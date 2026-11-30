@@ -182,7 +182,8 @@ def main() -> None:
     parser.add_argument("--num-samples", type=int, default=8, help="Number of consecutive rows; 0 means all remaining.")
     parser.add_argument("--start-index", type=int, default=0)
     parser.add_argument(
-        "--preview-rollout-shape", action="store_true",
+        "--preview-rollout-shape",
+        action="store_true",
         help="Preview with training rollout dimensions and prompt processing, trimming MP4s to the source timeline.",
     )
     parser.add_argument("--validation-indices", type=_validation_indices, help="Comma-separated held-out row indices.")
@@ -244,10 +245,14 @@ def main() -> None:
         expected_format = "minimax_h3_sft_lora" if args.validation_sft else "minimax_h3_rl_lora"
         if validate and adapter_manifest.get("format") != expected_format:
             raise ValueError(f"Offline validation expected an adapter of format {expected_format}.")
-        if validate and not args.validation_sft and (
-            adapter_manifest.get("adapter") not in {"default", "old"}
-            or type(adapter_manifest.get("step")) is not int
-            or adapter_manifest["step"] < 0
+        if (
+            validate
+            and not args.validation_sft
+            and (
+                adapter_manifest.get("adapter") not in {"default", "old"}
+                or type(adapter_manifest.get("step")) is not int
+                or adapter_manifest["step"] < 0
+            )
         ):
             raise ValueError("The RL adapter manifest must identify its checkpoint step and policy.")
     data_manifest = json.loads((data_file.parent / "conversion_manifest.json").read_text())

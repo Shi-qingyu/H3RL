@@ -142,6 +142,7 @@ def test_megatron_worker_initialization_selects_ppo_loss(monkeypatch, public_rec
 
     config = OmegaConf.load(public_recipe_config)
     worker = object.__new__(workers.ActorRolloutRefWorker)
+    worker._rank = 0
     worker.config = config.actor_rollout_ref
     worker.role = "actor"
     worker.distillation_enabled = False

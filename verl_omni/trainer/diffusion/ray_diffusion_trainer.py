@@ -665,9 +665,7 @@ class BaseRayDiffusionTrainer(ABC):
 
             source_videos = None
             if self.config.trainer.get("rollout_data_save_source_video", False):
-                source_videos = [
-                    (item.non_tensor_batch.get("extra_info") or {}).get("source_video") for item in batch
-                ]
+                source_videos = [(item.non_tensor_batch.get("extra_info") or {}).get("source_video") for item in batch]
             self._dump_generations(
                 inputs=inputs,
                 outputs=outputs,

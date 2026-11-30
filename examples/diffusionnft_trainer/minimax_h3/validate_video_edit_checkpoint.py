@@ -37,8 +37,10 @@ METRICS = ("score", "instruction_following", "source_fidelity", "visual_quality"
 
 def _gpu_pairs(gpus: str) -> list[str]:
     ids = [item.strip() for item in gpus.split(",")]
-    if len(ids) not in (4, 6) or len(set(ids)) != len(ids) or any(
-        not re.fullmatch(r"0|[1-9][0-9]*|GPU-[0-9a-fA-F-]+", i) for i in ids
+    if (
+        len(ids) not in (4, 6)
+        or len(set(ids)) != len(ids)
+        or any(not re.fullmatch(r"0|[1-9][0-9]*|GPU-[0-9a-fA-F-]+", i) for i in ids)
     ):
         raise argparse.ArgumentTypeError("Pass four or six distinct GPU IDs in TP pairs.")
     return [",".join(ids[i : i + 2]) for i in range(0, len(ids), 2)]
@@ -108,8 +110,14 @@ def _stop_workers(processes: list[subprocess.Popen]) -> None:
 
 
 def _generate_and_score(
-    args, output: Path, adapter: Path, groups: list[list[int]], source_dir: Path | None = None,
-    *, sft: bool = False, output_short_edge: int | None = None,
+    args,
+    output: Path,
+    adapter: Path,
+    groups: list[list[int]],
+    source_dir: Path | None = None,
+    *,
+    sft: bool = False,
+    output_short_edge: int | None = None,
 ) -> None:
     running = []
     try:
@@ -241,16 +249,24 @@ def _evaluate_checkpoint(
             export_env.setdefault("OMP_NUM_THREADS", "4")
             subprocess.run(
                 [
-                    sys.executable, "-m", f"{PACKAGE}.export_video_edit_rl_adapter",
-                    "--actor-dir", str(checkpoint / "actor"),
-                    "--adapter", args.adapter,
-                    "--template", str(args.template),
-                    "--output-dir", str(adapter),
+                    sys.executable,
+                    "-m",
+                    f"{PACKAGE}.export_video_edit_rl_adapter",
+                    "--actor-dir",
+                    str(checkpoint / "actor"),
+                    "--adapter",
+                    args.adapter,
+                    "--template",
+                    str(args.template),
+                    "--output-dir",
+                    str(adapter),
                 ],
                 env=export_env,
                 check=True,
             )
-        _generate_and_score(args, output, adapter, groups, source_dir, sft=sft, output_short_edge=args.output_short_edge)
+        _generate_and_score(
+            args, output, adapter, groups, source_dir, sft=sft, output_short_edge=args.output_short_edge
+        )
     summary = {**config, **_aggregate(output, indices, groups)}
     pending = output / "summary.json.tmp"
     pending.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")

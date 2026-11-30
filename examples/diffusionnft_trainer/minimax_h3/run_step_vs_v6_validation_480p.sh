@@ -9,7 +9,7 @@ while (( $# )) && [[ $1 != --* ]]; do
     shift
 done
 if (( ${#steps[@]} == 0 )); then
-    steps=(65 70 75 80 85 90 95 100 105 110)
+    steps=(70 80 90 100 110)
 fi
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
