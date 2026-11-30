@@ -181,8 +181,14 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True, help="Directory for this preview or GPU group.")
     parser.add_argument("--num-samples", type=int, default=8, help="Number of consecutive rows; 0 means all remaining.")
     parser.add_argument("--start-index", type=int, default=0)
+    parser.add_argument(
+        "--preview-rollout-shape", action="store_true",
+        help="Preview with training rollout dimensions and prompt processing, trimming MP4s to the source timeline.",
+    )
     parser.add_argument("--validation-indices", type=_validation_indices, help="Comma-separated held-out row indices.")
     parser.add_argument("--validation-source-dir", type=Path, help="Shared directory for validation input videos.")
+    parser.add_argument("--validation-sft", action="store_true", help="Score the prepared pre-RL SFT baseline.")
+    parser.add_argument("--validation-output-short-edge", type=int, help="Scale each validation canvas to this edge.")
     parser.add_argument("--reward-url", help="VideoReward /score endpoint for offline validation.")
     parser.add_argument("--score-weights", type=float, nargs=3, default=[1.0, 1.0, 1.0], metavar=("IF", "SF", "VQ"))
     parser.add_argument("--seed", type=int, default=42)
@@ -194,16 +200,22 @@ def main() -> None:
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable name or path for saving MP4 videos.")
     args = parser.parse_args()
     validate = args.validation_indices is not None
+    rollout_geometry = validate or args.preview_rollout_shape
+    if (args.validation_sft or args.validation_output_short_edge is not None) and not validate:
+        parser.error("Validation policy and canvas overrides require --validation-indices.")
+    edge = args.validation_output_short_edge
+    if edge is not None and (edge <= 0 or edge % 32):
+        parser.error("--validation-output-short-edge must be a positive multiple of 32.")
     if validate != bool(args.reward_url):
         parser.error("Use --validation-indices and --reward-url together.")
     if args.validation_source_dir is not None and not validate:
         parser.error("--validation-source-dir requires --validation-indices.")
     if validate and (args.base_only or args.lora_path is None):
-        parser.error("Offline validation requires --lora-path pointing to an exported RL adapter.")
+        parser.error("Offline validation requires --lora-path pointing to the selected adapter.")
     if any(not math.isfinite(w) or w < 0 for w in args.score_weights) or not 0 < sum(args.score_weights) < math.inf:
         parser.error("--score-weights must be finite, nonnegative and have a positive finite sum.")
     if args.attention_backend is None:
-        args.attention_backend = "TORCH_SDPA" if validate else "FLASH_ATTN_3_HUB"
+        args.attention_backend = "TORCH_SDPA" if rollout_geometry else "FLASH_ATTN_3_HUB"
     ffmpeg_exe = shutil.which(args.ffmpeg)
     if ffmpeg_exe is None:
         parser.error("FFmpeg is unavailable; add it to PATH or pass --ffmpeg /path/to/ffmpeg.")
@@ -229,9 +241,10 @@ def main() -> None:
         adapter_manifest = json.loads((lora_path / "conversion_manifest.json").read_text())
         if Path(adapter_manifest["base_model"]).resolve() != model_path:
             raise ValueError("The adapter was prepared for a different H3 base.")
-        if validate and adapter_manifest.get("format") != "minimax_h3_rl_lora":
-            raise ValueError("Offline checkpoint validation requires an exported RL adapter.")
-        if validate and (
+        expected_format = "minimax_h3_sft_lora" if args.validation_sft else "minimax_h3_rl_lora"
+        if validate and adapter_manifest.get("format") != expected_format:
+            raise ValueError(f"Offline validation expected an adapter of format {expected_format}.")
+        if validate and not args.validation_sft and (
             adapter_manifest.get("adapter") not in {"default", "old"}
             or type(adapter_manifest.get("step")) is not int
             or adapter_manifest["step"] < 0
@@ -255,7 +268,7 @@ def main() -> None:
 
     output_dir.mkdir(parents=True, exist_ok=False)
     (output_dir / "videos").mkdir()
-    if validate:
+    if rollout_geometry:
         from transformers import AutoTokenizer
 
         source_dir = (args.validation_source_dir or output_dir / "sources").expanduser().resolve()
@@ -271,13 +284,15 @@ def main() -> None:
         "lora_path": str(lora_path) if lora_path else None,
         "data_file": str(data_file),
         "output_dir": str(output_dir),
-        "timing_policy": "full V6 rollout_shape" if validate else "align source to 17n+5 and trim the alignment tail",
-        "canvas_policy": "per-row V6 rollout_shape" if validate else "per-row V6 source_height/source_width",
+        "timing_policy": "full V6 rollout_shape" if validate else "export source timeline and trim the alignment tail",
+        "canvas_policy": "per-row V6 rollout_shape" if rollout_geometry else "per-row V6 source_height/source_width",
+        "reference_video_short_edge": os.environ.get("H3_REFERENCE_VIDEO_SHORT_EDGE", "native"),
         "minimum_generation_request_frames": 1,
         "selected_samples": count,
     }
     (output_dir / "run_config.json").write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
-    lora_request = LoRARequest("h3-rl-v6" if validate else "h3-sft-v6", 1, str(lora_path)) if lora_path else None
+    policy_name = "h3-rl-v6" if validate and not args.validation_sft else "h3-sft-v6"
+    lora_request = LoRARequest(policy_name, 1, str(lora_path)) if lora_path else None
     print(f"Generating {count} samples into {output_dir}", flush=True)
     engine = Omni(
         model=str(model_path / "Ref2VA"),
@@ -297,7 +312,7 @@ def main() -> None:
         max_num_seqs=1,
         **(
             {"diffusion_offload_config": {"mode": "layer", "components": ["dit", "text_encoder"], "pin_memory": False}}
-            if validate
+            if rollout_geometry
             else {"enable_layerwise_offload": True}
         ),
         diffusion_attention_backend=args.attention_backend,
@@ -326,7 +341,12 @@ def main() -> None:
                 start_time = references[0].get("start_time_seconds") or 0.0
                 if start_time != 0.0:
                     raise ValueError("Source-length previews require the complete source video without an offset.")
-                if validate:
+                if not validate:
+                    source_metadata = _probe_video(str(source))
+                    source_frames = source_metadata["frame_count"]
+                    if source_frames <= 0 or source_metadata["fps"] != MINIMAX_H3_FPS:
+                        raise ValueError(f"Row {index} requires a nonempty 24 FPS source.")
+                if rollout_geometry:
                     shape = info["rollout_shape"]
                     requested_frames = shape["num_frames"]
                     height, width, fps = shape["height"], shape["width"], shape["frame_rate"]
@@ -337,24 +357,27 @@ def main() -> None:
                         or min(requested_frames, height, width) < 1
                     ):
                         raise ValueError(f"Row {index} has invalid H3 rollout shape: {shape}")
+                    if edge is not None:
+                        short = min(height, width)
+                        height = 32 * round(height * edge / (32 * short))
+                        width = 32 * round(width * edge / (32 * short))
+                        shape = {**shape, "height": height, "width": width}
                 else:
-                    source_metadata = _probe_video(str(source))
                     fps = source_metadata["fps"]
-                    source_frames = source_metadata["frame_count"]
-                    if source_frames <= 0:
-                        raise ValueError(f"Row {index} source video has no frames.")
                     requested_frames = source_frames
                     height, width = info["source_height"], info["source_width"]
                 if fps != MINIMAX_H3_FPS:
                     raise ValueError(f"Row {index} has {fps} FPS; prepared V6 videos require 24 FPS.")
                 generation_frames = minimax_h3_align_frame_count(requested_frames)
+                if not validate and generation_frames < source_frames:
+                    raise ValueError(f"Row {index} rollout is shorter than its {source_frames}-frame source.")
                 print(f"Row {index}: generating {generation_frames} frames at {fps:g} FPS", flush=True)
                 seed = args.seed if validate else args.seed + index
                 engine_prompt = {
                     "prompt": prompt,
                     "multi_modal_data": {"video": [{"path": str(source), "start_time_seconds": start_time}]},
                 }
-                if validate:
+                if rollout_geometry:
                     engine_prompt["prompt_ids"] = tokenizer(
                         prompt.strip(), add_special_tokens=False, truncation=True, max_length=12288
                     )["input_ids"]
@@ -381,7 +404,7 @@ def main() -> None:
                         "duration_seconds": requested_frames / fps,
                         "video_flow_shift": 12.0,
                         "reference_image_short_edge": args.reference_image_short_edge,
-                        **({MINIMAX_H3_TOKEN_ID_NATIVE_KEY: True} if validate else {}),
+                        **({MINIMAX_H3_TOKEN_ID_NATIVE_KEY: True} if rollout_geometry else {}),
                     },
                 )
                 results = engine.generate(
@@ -400,7 +423,7 @@ def main() -> None:
                     raise RuntimeError(f"Expected RGB video, got {frames.shape}.")
                 if frames.shape[0] != generation_frames:
                     raise RuntimeError(f"Expected {generation_frames} generated frames, got {frames.shape[0]}.")
-                if validate and frames.shape[1:3] != (height, width):
+                if rollout_geometry and frames.shape[1:3] != (height, width):
                     raise RuntimeError(f"Row {index} returned {frames.shape[1:3]} instead of {(height, width)}.")
                 if not validate:
                     # Preview only the source timeline. Score the full decoded validation rollout.
@@ -437,8 +460,8 @@ def main() -> None:
                         source_preview=os.path.relpath(archived, output_dir),
                         rollout_shape=shape,
                         num_inference_steps=args.num_inference_steps,
-                        adapter_name=adapter_manifest["adapter"],
-                        step=adapter_manifest["step"],
+                        adapter_name="v6_sft" if args.validation_sft else adapter_manifest["adapter"],
+                        step=0 if args.validation_sft else adapter_manifest["step"],
                         **scores,
                     )
                 else:

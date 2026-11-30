@@ -42,9 +42,12 @@ def summarize_offline_validation(run_dir: Path, outputs: list[Path]) -> None:
     for output in outputs:
         summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
         match = re.fullmatch(r"global_step_(\d+)", Path(summary["checkpoint"]).name)
-        if not match:
+        if summary.get("policy") == "v6_sft":
+            step = 0
+        elif match:
+            step = int(match[1])
+        else:
             raise ValueError(f"Invalid checkpoint in {output}: {summary['checkpoint']}")
-        step = int(match[1])
         if step in by_step:
             raise ValueError(f"Duplicate checkpoint step {step} in {output} and {by_step[step][0]}")
         by_step[step] = (output, summary)
@@ -69,9 +72,14 @@ def summarize_offline_validation(run_dir: Path, outputs: list[Path]) -> None:
         for field in config_fields:
             if summary[field] != baseline[field]:
                 raise ValueError(f"Cannot compare steps {baseline_step} and {step}: {field} differs.")
+        for field in ("reference_video_short_edge", "output_short_edge"):
+            if summary.get(field) != baseline.get(field):
+                raise ValueError(f"Cannot compare steps {baseline_step} and {step}: {field} differs.")
+        label = {"policy": output.name} if baseline.get("policy") == "v6_sft" else {}
         trend.append(
             {
                 "step": step,
+                **label,
                 "samples": len(summary["samples"]),
                 **{f"mean_{metric}": value for metric, value in summary["mean"].items()},
                 "baseline_step": baseline_step,
@@ -96,6 +104,7 @@ def summarize_offline_validation(run_dir: Path, outputs: list[Path]) -> None:
                     "sample_id": key[1],
                     "seed": key[2],
                     "step": step,
+                    **label,
                     **{metric: sample[metric] for metric in summary["mean"]},
                     "baseline_step": baseline_step,
                     "score_delta": sample["score"] - baseline_scores[key],

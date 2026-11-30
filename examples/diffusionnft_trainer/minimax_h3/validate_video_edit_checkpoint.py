@@ -37,12 +37,14 @@ METRICS = ("score", "instruction_following", "source_fidelity", "visual_quality"
 
 def _gpu_pairs(gpus: str) -> list[str]:
     ids = [item.strip() for item in gpus.split(",")]
-    if len(ids) != 6 or any(not re.fullmatch(r"0|[1-9][0-9]*", i) for i in ids) or len(set(ids)) != 6:
-        raise argparse.ArgumentTypeError("Pass six distinct local GPU indices, for example 1,2,3,4,5,6.")
-    return [",".join(ids[i : i + 2]) for i in range(0, 6, 2)]
+    if len(ids) not in (4, 6) or len(set(ids)) != len(ids) or any(
+        not re.fullmatch(r"0|[1-9][0-9]*|GPU-[0-9a-fA-F-]+", i) for i in ids
+    ):
+        raise argparse.ArgumentTypeError("Pass four or six distinct GPU IDs in TP pairs.")
+    return [",".join(ids[i : i + 2]) for i in range(0, len(ids), 2)]
 
 
-def _validation_groups(data_file: Path, count: int) -> tuple[list[int], list[list[int]]]:
+def _validation_groups(data_file: Path, count: int, num_groups: int = 3) -> tuple[list[int], list[list[int]]]:
     info = pq.read_table(data_file, columns=["extra_info"])["extra_info"]
     if not len(info) or count < 0:
         raise ValueError("The validation split must be nonempty and --num-samples must be >= 0.")
@@ -54,8 +56,8 @@ def _validation_groups(data_file: Path, count: int) -> tuple[list[int], list[lis
     for index in indices:
         shape = info[index].as_py()["rollout_shape"]
         costs[index] = shape["num_frames"] * shape["height"] * shape["width"]
-    groups = [[], [], []]
-    loads = [0, 0, 0]
+    groups = [[] for _ in range(num_groups)]
+    loads = [0] * num_groups
     for index in sorted(indices, key=costs.__getitem__, reverse=True):
         group = loads.index(min(loads))
         groups[group].append(index)
@@ -106,7 +108,8 @@ def _stop_workers(processes: list[subprocess.Popen]) -> None:
 
 
 def _generate_and_score(
-    args, output: Path, adapter: Path, groups: list[list[int]], source_dir: Path | None = None
+    args, output: Path, adapter: Path, groups: list[list[int]], source_dir: Path | None = None,
+    *, sft: bool = False, output_short_edge: int | None = None,
 ) -> None:
     running = []
     try:
@@ -148,6 +151,10 @@ def _generate_and_score(
             ]
             if source_dir is not None:
                 command.extend(["--validation-source-dir", str(source_dir)])
+            if sft:
+                command.append("--validation-sft")
+            if output_short_edge is not None:
+                command.extend(["--validation-output-short-edge", str(output_short_edge)])
             print(f"GPU {gpu_pair}: rows {rows}, log {log_path}", flush=True)
             with log_path.open("w") as log:
                 process = subprocess.Popen(
@@ -190,18 +197,12 @@ def _aggregate(output: Path, indices: list[int], groups: list[list[int]]) -> dic
     return {"mean": means, "val-aggregate/reward/mean": means["score"], "samples": [rows[i] for i in indices]}
 
 
-def _evaluate_checkpoint(
-    args: argparse.Namespace,
-    checkpoint: Path,
-    output: Path,
-    indices: list[int],
-    groups: list[list[int]],
-    health: dict,
-    source_dir: Path | None = None,
-) -> None:
-    print(f"Offline validation: {output}", flush=True)
-    config = {
+def _validation_config(args, checkpoint, indices, groups, health, *, sft):
+    return {
         "checkpoint": str(checkpoint),
+        "policy": "v6_sft" if sft else "rl",
+        "reference_video_short_edge": os.environ.get("H3_REFERENCE_VIDEO_SHORT_EDGE", "native"),
+        "output_short_edge": args.output_short_edge,
         "adapter": args.adapter,
         "base_model": str(args.model_path.resolve()),
         "data_file": str(args.data_file.resolve()),
@@ -216,29 +217,40 @@ def _evaluate_checkpoint(
         "gpu_pairs": args.gpus,
         "rows_by_group": groups,
     }
+
+
+def _evaluate_checkpoint(
+    args: argparse.Namespace,
+    checkpoint: Path,
+    output: Path,
+    indices: list[int],
+    groups: list[list[int]],
+    health: dict,
+    source_dir: Path | None = None,
+    *,
+    sft: bool = False,
+) -> None:
+    print(f"Offline validation: {output}", flush=True)
+    config = _validation_config(args, checkpoint, indices, groups, health, sft=sft)
     (output / "run_config.json").write_text(json.dumps(config, indent=2) + "\n")
     with tempfile.TemporaryDirectory(prefix="weights_", dir=output) as work:
-        adapter = Path(work) / "adapter"
-        export_env = _worker_env("")
-        export_env.setdefault("OMP_NUM_THREADS", "4")
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                f"{PACKAGE}.export_video_edit_rl_adapter",
-                "--actor-dir",
-                str(checkpoint / "actor"),
-                "--adapter",
-                args.adapter,
-                "--template",
-                str(args.template),
-                "--output-dir",
-                str(adapter),
-            ],
-            env=export_env,
-            check=True,
-        )
-        _generate_and_score(args, output, adapter, groups, source_dir)
+        adapter = args.template
+        if not sft:
+            adapter = Path(work) / "adapter"
+            export_env = _worker_env("")
+            export_env.setdefault("OMP_NUM_THREADS", "4")
+            subprocess.run(
+                [
+                    sys.executable, "-m", f"{PACKAGE}.export_video_edit_rl_adapter",
+                    "--actor-dir", str(checkpoint / "actor"),
+                    "--adapter", args.adapter,
+                    "--template", str(args.template),
+                    "--output-dir", str(adapter),
+                ],
+                env=export_env,
+                check=True,
+            )
+        _generate_and_score(args, output, adapter, groups, source_dir, sft=sft, output_short_edge=args.output_short_edge)
     summary = {**config, **_aggregate(output, indices, groups)}
     pending = output / "summary.json.tmp"
     pending.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
@@ -266,7 +278,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("checkpoint", type=Path, help="Training run directory, global_step_N directory, or its actor.")
     parser.add_argument("--steps", type=int, nargs="+", help="Evaluate these saved steps when given a training run.")
-    parser.add_argument("--gpus", type=_gpu_pairs, default="1,2,3,4,5,6", help="Six local GPU indices in TP pairs.")
+    parser.add_argument("--gpus", type=_gpu_pairs, default="1,2,3,4,5,6", help="Four or six local GPUs in TP pairs.")
+    parser.add_argument("--compare-sft", action="store_true", help="Also score the warm-start SFT on the same rows.")
+    parser.add_argument("--reuse-sft", type=Path, help="Use a completed v6_sft directory for --compare-sft.")
+    parser.add_argument("--output-short-edge", type=int, help="Set the generated video's short edge.")
     parser.add_argument("--reward-gpu", type=int, default=7, help="Local GPU for the sweep's dedicated reward model.")
     parser.add_argument("--reward-python", type=Path, help="Python executable in the VideoReward environment.")
     parser.add_argument("--adapter", choices=["default", "old"], default="default", help="default is current policy.")
@@ -281,6 +296,8 @@ def main() -> None:
     parser.add_argument("--reference-image-short-edge", type=int, default=2048)
     parser.add_argument("--attention-backend", default="TORCH_SDPA")
     args = parser.parse_args()
+    if args.reuse_sft and not args.compare_sft:
+        parser.error("--reuse-sft requires --compare-sft")
     path = args.checkpoint.resolve()
     if path.name == "actor":
         path = path.parent
@@ -288,7 +305,7 @@ def main() -> None:
     if sweep:
         run_dir = path
         checkpoints = _completed_checkpoints(run_dir / "checkpoints", args.steps)
-        if args.reward_gpu < 0 or str(args.reward_gpu) in ",".join(args.gpus).split(","):
+        if not args.compare_sft and (args.reward_gpu < 0 or str(args.reward_gpu) in ",".join(args.gpus).split(",")):
             parser.error("--reward-gpu must be a separate, nonnegative local GPU index")
     else:
         if args.steps:
@@ -306,10 +323,48 @@ def main() -> None:
     root = (args.output_root or run_dir / "offline_validation").resolve()
     if root.is_relative_to(run_dir / "checkpoints") or any(root.is_relative_to(p) for p in checkpoints):
         parser.error("Choose an output directory outside the checkpoints.")
-    indices, groups = _validation_groups(args.data_file, args.num_samples)
+    indices, groups = _validation_groups(args.data_file, args.num_samples, len(args.gpus))
     root.mkdir(parents=True, exist_ok=True)
     prefix = f"{'sweep' if sweep else path.name}_{args.adapter}_{datetime.now():%Y%m%d_%H%M%S}_"
     output = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+    if args.compare_sft:
+        from .summarize_offline_validation import summarize_offline_validation
+
+        health = _reward_health(args.reward_url)
+        completed = []
+        policies = [("v6_sft", args.template.resolve()), *((ckpt.name, ckpt) for ckpt in checkpoints)]
+        for policy, weights in policies:
+            policy_dir = output / policy
+            if policy == "v6_sft" and args.reuse_sft:
+                baseline = args.reuse_sft.resolve()
+                summary = json.loads((baseline / "summary.json").read_text())
+                expected = _validation_config(args, weights, indices, groups, health, sft=True)
+                for field, value in expected.items():
+                    if field not in ("gpu_pairs", "rows_by_group", "reward_url") and summary.get(field) != value:
+                        raise ValueError(f"Cannot reuse {baseline}: {field} differs.")
+                if sorted(sample["row_index"] for sample in summary["samples"]) != sorted(indices):
+                    raise ValueError(f"Incomplete SFT baseline in {baseline}")
+                for sample in summary["samples"]:
+                    report = baseline / sample["report"]
+                    record = json.loads(report.read_text())
+                    for field in ("generated_video", "source_preview"):
+                        media = report.parent / record[field]
+                        if not media.is_file():
+                            raise FileNotFoundError(media)
+                policy_dir.symlink_to(os.path.relpath(baseline, output), target_is_directory=True)
+                print(f"Reusing {len(indices)} SFT scores and videos from {baseline}", flush=True)
+            else:
+                policy_dir.mkdir()
+                _evaluate_checkpoint(
+                    args, weights, policy_dir, indices, groups, health, output / "sources", sft=policy == "v6_sft"
+                )
+            completed.append(policy_dir)
+            summarize_offline_validation(output, completed)
+        pointer = output / ".latest_complete.json.tmp"
+        pointer.write_text(json.dumps({"run": output.name}) + "\n")
+        pointer.replace(root / "latest_complete.json")
+        print(f"Validation means and paired scores: {output / 'reward_trend.csv'}, {output / 'paired_samples.csv'}")
+        return
     if not sweep:
         _evaluate_checkpoint(args, path, output, indices, groups, _reward_health(args.reward_url))
         return
