@@ -44,7 +44,7 @@ class TestReverseMergePreservesRawKeys:
     """Verify that OmegaConf.merge(raw, composed) keeps keys from the raw
     YAML that are absent from the hydra-composed DictConfig.
 
-    This is the core logic added to ``scripts/print_cfg.py`` to fix the
+    This is the core logic added to ``scripts/utils/print_cfg.py`` to fix the
     generated-config CI check.
     """
 

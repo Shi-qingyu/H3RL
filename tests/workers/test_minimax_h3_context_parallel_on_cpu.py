@@ -13,15 +13,25 @@
 # limitations under the License.
 """CPU contract tests for MiniMax H3 Diffusers context parallelism."""
 
+from datetime import timedelta
+from types import SimpleNamespace
+
 import pytest
 import torch
+import torch.distributed as dist
+from tensordict import TensorDict
+from torch.distributed.device_mesh import init_device_mesh
 
 from tests.special_e2e.run_flowgrpo_minimax_h3_tiny import _hydra_overrides, _validate_actor_sp
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
+    AUDIO_ROW_WIDTH,
     TEXT_TAG,
+    VIDEO_ROW_WIDTH,
     h3_ulysses_forward,
+    pack_video_audio_rows,
     pad_h3_layout_for_ulysses,
 )
+from verl_omni.workers.engine.fsdp.diffusers_impl import NFTDiffusersFSDPEngine
 
 _TINY_H3 = dict(
     in_channels=4,
@@ -183,3 +193,77 @@ def test_minimax_h3_smoke_config_enables_sp_for_each_task(task, train_batch_size
 def test_minimax_h3_smoke_config_rejects_invalid_sp_partition() -> None:
     with pytest.raises(ValueError, match="must be divisible"):
         _validate_actor_sp(num_gpus=4, actor_sp=3)
+
+
+def _nft_engine_and_batch(mesh=None):
+    engine = object.__new__(NFTDiffusersFSDPEngine)
+    engine.ulysses_device_mesh = mesh
+    engine.use_ulysses_sp = mesh is not None
+    engine.ulysses_sequence_parallel_size = 1 if mesh is None else mesh["ulysses"].size()
+    engine.model_config = SimpleNamespace(
+        architecture="MiniMaxH3Pipeline", algorithm="diffusion_nft", external_lib=None
+    )
+    engine.module = torch.nn.Identity()
+    engine.scheduler = SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000))
+    batch = TensorDict(
+        {
+            "latents_clean": torch.zeros(1, 4 * VIDEO_ROW_WIDTH + 6 * AUDIO_ROW_WIDTH),
+            "train_timesteps": torch.tensor([[500, 500]]),
+            "latent_meta": torch.tensor([[4, 6, 1, 4, 4, 3]]),
+            "prompt_embeds": torch.zeros(1, 2, 4),
+            "prompt_embeds_mask": torch.ones(1, 2),
+        },
+        batch_size=[1],
+    )
+    return engine, batch
+
+
+def _nft_noisy_latents(engine, batch, step):
+    inputs, _, context = engine.prepare_model_inputs(batch, step)
+    visible = pack_video_audio_rows(inputs["video_rows"], inputs["audio_rows"])
+    torch.testing.assert_close(context["xt"], visible, rtol=0, atol=0)
+    return context["xt"]
+
+
+def _check_nft_noise_by_sp_group(rank, rendezvous):
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4, timeout=timedelta(seconds=45))
+    try:
+        mesh = init_device_mesh("cpu", (2, 1, 2), mesh_dim_names=("dp", "ring", "ulysses"))
+        engine, batch = _nft_engine_and_batch(mesh)
+        torch.manual_seed(100 + rank)
+        previous = None
+        for step in (0, 1):
+            noisy = _nft_noisy_latents(engine, batch, step)
+            assert noisy.std() > 0
+            gathered = [torch.empty_like(noisy) for _ in range(4)]
+            dist.all_gather(gathered, noisy)
+            torch.testing.assert_close(gathered[0], gathered[1], rtol=0, atol=0)
+            torch.testing.assert_close(gathered[2], gathered[3], rtol=0, atol=0)
+            assert not torch.allclose(gathered[0], gathered[2])
+            if previous is not None:
+                assert not torch.allclose(noisy, previous)
+            previous = noisy
+
+        fixed_noise = torch.full_like(batch["latents_clean"], float(rank + 1))
+        for explicit_noise in (fixed_noise, torch.stack([fixed_noise * 3, fixed_noise], dim=1)):
+            batch["forward_noise"] = explicit_noise
+            saved_noise = explicit_noise.clone()
+            torch.testing.assert_close(_nft_noisy_latents(engine, batch, 1), fixed_noise * 0.5)
+            torch.testing.assert_close(batch["forward_noise"], saved_noise, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_nft_noise_is_shared_within_each_ulysses_group(tmp_path):
+    torch.multiprocessing.start_processes(
+        _check_nft_noise_by_sp_group, args=((tmp_path / "rendezvous").as_uri(),), nprocs=4, start_method="fork"
+    )
+
+
+def test_nft_without_sp_uses_local_training_noise():
+    engine, batch = _nft_engine_and_batch()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        expected = torch.randn_like(batch["latents_clean"]) * 0.5
+        torch.manual_seed(17)
+        torch.testing.assert_close(_nft_noisy_latents(engine, batch, 0), expected, rtol=0, atol=0)

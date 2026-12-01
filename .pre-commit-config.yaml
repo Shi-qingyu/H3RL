@@ -16,7 +16,7 @@ repos:
     hooks:
       - id: autogen-trainer-cfg
         name: Generate and verify verl_omni/trainer/config/_generated_*.yaml
-        entry: scripts/generate_trainer_config.sh
+        entry: scripts/utils/generate_trainer_config.sh
         language: script
         pass_filenames: false
 

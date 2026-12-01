@@ -97,6 +97,7 @@ from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.tracking import (
     _export_video,
     batch_items,
+    export_rollout_comparison,
     export_source_video_preview,
     log_wandb_media,
     validate_audio_batch,
@@ -260,6 +261,7 @@ def dump_generations(
     media_kind=None,
     previews=None,
     source_videos=None,
+    save_comparison=False,
 ):
     """Dump samples to disk as media files plus a JSONL index.
 
@@ -374,6 +376,8 @@ def dump_generations(
         saved_sources = {}
         source_previews = []
         source_errors = []
+        comparison_paths = [None] * n
+        comparison_errors = [None] * n
         for i, source in enumerate(source_videos[:n]):
             try:
                 if not isinstance(source, str) or not os.path.isabs(source):
@@ -394,10 +398,25 @@ def dump_generations(
                 sys_logger.warning("Source preview export failed at step %s sample %s: %s", global_steps, i, error)
                 source_previews.append(None)
                 source_errors.append(str(error))
+                continue
+            if save_comparison and output_paths[i] is not None:
+                path = Path(visual_folder) / f"{i}.comparison.mp4"
+                try:
+                    export_rollout_comparison(
+                        saved_sources[key], output_paths[i], path, width=width, score=float(scores[i])
+                    )
+                    comparison_paths[i] = str(path)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    sys_logger.warning("Comparison export failed at step %s sample %s: %s", global_steps, i, error)
+                    comparison_errors[i] = str(error)
         base_data["source_video_original"] = list(source_videos[:n])
         base_data["source_video"] = source_previews
         if any(source_errors):
             base_data["source_video_export_error"] = source_errors
+        if save_comparison:
+            base_data["comparison_video"] = comparison_paths
+            if any(comparison_errors):
+                base_data["comparison_video_export_error"] = comparison_errors
     if any(video_export_errors):
         base_data["output_fallback"] = output_fallback_paths
         base_data["video_export_error"] = video_export_errors
@@ -613,6 +632,7 @@ class BaseRayDiffusionTrainer(ABC):
         media_kind=None,
         previews=None,
         source_videos=None,
+        save_comparison=False,
     ):
         """Dump media with the shared exporter at the current training step."""
         return dump_generations(
@@ -630,6 +650,7 @@ class BaseRayDiffusionTrainer(ABC):
             media_kind=media_kind,
             previews=previews,
             source_videos=source_videos,
+            save_comparison=save_comparison,
         )
 
     def _log_rollout_data(
@@ -664,7 +685,8 @@ class BaseRayDiffusionTrainer(ABC):
             media_kind = resolve_batch_media_kind(media_kind_values or [])
 
             source_videos = None
-            if self.config.trainer.get("rollout_data_save_source_video", False):
+            save_comparison = self.config.trainer.get("rollout_data_save_comparison", False)
+            if save_comparison or self.config.trainer.get("rollout_data_save_source_video", False):
                 source_videos = [(item.non_tensor_batch.get("extra_info") or {}).get("source_video") for item in batch]
             self._dump_generations(
                 inputs=inputs,
@@ -680,6 +702,7 @@ class BaseRayDiffusionTrainer(ABC):
                 media_kind=media_kind,
                 previews=previews_from_batch(batch),
                 source_videos=source_videos,
+                save_comparison=save_comparison,
             )
 
     def _maybe_log_val_generations(

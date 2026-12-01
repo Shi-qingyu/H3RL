@@ -27,7 +27,7 @@ import torch
 
 @pytest.fixture(scope="module")
 def benchmark_module():
-    scripts = Path(__file__).parents[2] / "scripts"
+    scripts = Path(__file__).parents[2] / "scripts" / "train"
     metrics_spec = importlib.util.spec_from_file_location(
         "snapshot_benchmark_metrics", scripts / "snapshot_benchmark_metrics.py"
     )

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Guards for scripts/generate_trainer_config.sh.
+"""Guards for scripts/utils/generate_trainer_config.sh.
 
 The script's verl probe decides whether the omni config checks run; a failed
 probe must abort the script in CI instead of silently skipping them.
@@ -22,7 +22,7 @@ import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = REPO_ROOT / "scripts" / "generate_trainer_config.sh"
+SCRIPT = REPO_ROOT / "scripts" / "utils" / "generate_trainer_config.sh"
 
 
 def test_verl_probe_failure_fails_closed_in_ci():

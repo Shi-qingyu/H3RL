@@ -93,7 +93,7 @@ Three files, all headed `# Do not modify this file directly.`:
 After touching any config dataclass:
 
 ```bash
-scripts/generate_trainer_config.sh
+scripts/utils/generate_trainer_config.sh
 ```
 
 The script regenerates **and verifies** (`git diff --exit-code` per target); the

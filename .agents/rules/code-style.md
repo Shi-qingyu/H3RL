@@ -33,7 +33,7 @@ overrides in `pyproject.toml` before claiming type coverage; new public contract
 still need explicit types. Formatting is not a correctness check.
 
 Never hand-edit `_generated_*.yaml` — regenerate via
-`scripts/generate_trainer_config.sh` with the pinned dependencies installed
+`scripts/utils/generate_trainer_config.sh` with the pinned dependencies installed
 (see [config.md](config.md)).
 
 ## Spelling (enforced, repo-wide grep)

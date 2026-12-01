@@ -12,7 +12,7 @@ body:
     id: system-info
     attributes:
       label: System Info
-      description: Please share your system info with us. You can run the command `python scripts/diagnose.py` and copy-paste its output below.
+      description: Please share your system info with us. You can run the command `python scripts/utils/diagnose.py` and copy-paste its output below.
       placeholder: verl-omni version, platform, python version, ...
     validations:
       required: true

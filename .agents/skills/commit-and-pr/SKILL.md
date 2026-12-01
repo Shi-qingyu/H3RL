@@ -119,7 +119,7 @@ The PR body **must** include:
 ## Pre-commit
 
 Ensure hooks pass before committing (`pre-commit install` once). If you touched
-config dataclasses, run `scripts/generate_trainer_config.sh` and commit the
+config dataclasses, run `scripts/utils/generate_trainer_config.sh` and commit the
 regenerated `_generated_*.yaml` (see [config rule](../../rules/config.md)).
 
 ## Common Mistakes

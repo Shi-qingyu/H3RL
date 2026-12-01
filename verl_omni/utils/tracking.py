@@ -159,6 +159,45 @@ def export_source_video_preview(
         temporary.unlink(missing_ok=True)
 
 
+def export_rollout_comparison(
+    source_path: str, edited_path: str, output_path: Path, *, width: int, score: float
+) -> None:
+    """Join aligned source and edited clips with a reward caption and the edited audio track."""
+    from imageio_ffmpeg import get_ffmpeg_exe
+    from PIL import Image, ImageDraw, ImageFont
+
+    # Draw the footer once. Some imageio-ffmpeg builds omit the drawtext filter.
+    layout_width = max(width, 256)
+    font_size = min(28, layout_width // 16)
+    footer_height = 2 * ((font_size + 17) // 2)
+    font = ImageFont.load_default(size=font_size)
+    footer = Image.new("RGB", (2 * layout_width, footer_height), "#182022")
+    draw = ImageDraw.Draw(footer)
+    for center, label in ((layout_width // 2, "Source"), (3 * layout_width // 2, f"Edited  |  Reward {score:.4f}")):
+        draw.text((center, footer_height // 2), label, fill="white", font=font, anchor="mm")
+
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as work:
+        caption = Path(work) / "footer.png"
+        result = Path(work) / "comparison.mp4"
+        footer.resize((2 * width, footer_height)).save(caption)
+        filters = (
+            f"[0:v:0][1:v:0]hstack=shortest=1,pad=iw:ih+{footer_height}[pair];"
+            "[pair][2:v:0]overlay=x=0:y=main_h-overlay_h[video]"
+        )
+        subprocess.run(
+            [
+                get_ffmpeg_exe(), "-nostdin", "-loglevel", "error",
+                "-i", source_path, "-i", edited_path, "-i", str(caption),
+                "-filter_complex", filters, "-map", "[video]", "-map", "1:a:0?",
+                "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "copy",
+                "-movflags", "+faststart", str(result),
+            ],
+            check=True,
+            timeout=_FFMPEG_TIMEOUT_S,
+        )
+        result.replace(output_path)
+
+
 def _export_video(
     output: torch.Tensor,
     output_path: str,

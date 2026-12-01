@@ -1383,9 +1383,24 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
         return self._run_forward_backward_batch(data, loss_function, forward_only, timesteps_key="train_timesteps")
 
     def prepare_model_inputs(self, micro_batch: TensorDict, step: int):
-        latents, timesteps, loss_context = DiffusionModelBase.get_class(self.model_config).prepare_training_inputs(
-            micro_batch, step, self.scheduler
-        )
+        sample_sp_noise = self.use_ulysses_sp and "latents_clean" in micro_batch and "forward_noise" not in micro_batch
+        if sample_sp_noise:
+            # The output heads gather the sequence, so every rank needs the same full noisy input for the loss.
+            sp_group = self.ulysses_device_mesh.get_group(mesh_dim="ulysses")
+            clean = micro_batch["latents_clean"]
+            noise = torch.empty(clean.shape, dtype=torch.float32, device=clean.device)
+            if torch.distributed.get_rank(sp_group) == 0:
+                noise.normal_()
+            torch.distributed.broadcast(noise, group=sp_group, group_src=0)
+            micro_batch["forward_noise"] = noise
+        try:
+            latents, timesteps, loss_context = DiffusionModelBase.get_class(self.model_config).prepare_training_inputs(
+                micro_batch, step, self.scheduler
+            )
+        finally:
+            if sample_sp_noise:
+                # The next timestep reuses this micro-batch and needs a fresh draw.
+                del micro_batch["forward_noise"]
 
         prompt_embeds = micro_batch["prompt_embeds"]
         prompt_embeds_mask = micro_batch["prompt_embeds_mask"]
