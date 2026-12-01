@@ -14,7 +14,7 @@ export TRAIN_NODES=4
 export VIDEO_REWARD_URL=http://29.209.105.115:19085/score
 export VIDEO_REWARD_WEIGHTS='[1.0,1.0,1.0]'
 export DATA_DIR="$V6/data_all_passerby_remove"
-export TRAIN_480="$V6/train_passerby_remove_480p.parquet"
+export TRAIN_480="$V6/train_passerby_remove_480p_min22.parquet"
 export LORA_WARMSTART_PATH="$V6/sft_lora"
 export TOTAL_TRAINING_STEPS=1000
 
