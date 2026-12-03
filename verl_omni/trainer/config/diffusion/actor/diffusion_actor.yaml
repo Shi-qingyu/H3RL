@@ -44,10 +44,16 @@ diffusion_loss:
   # DiffusionNFT minimum adaptive denominator for x0 reconstruction losses
   adaptive_weight_min: 1e-5
 
+  # Magnitude of the normalized DiffusionART endpoint direction
+  art_guidance_gain: 1.0
+
+  # Reference SDE noise level for the DiffusionART directional mask
+  art_reference_noise_level: 0.8
+
   # DPO inverse temperature for pairwise flow-matching preference loss
   dpo_beta: 2000.0
 
-  # Flow-DPPO divergence threshold for masking high-KL policy updates
+  # Divergence threshold for the Flow-DPPO and DiffusionART update masks
   kl_mask_threshold: 1e-5
 
   # Whether Flow-DPPO normalizes mean drift by the scheduler SDE noise scale

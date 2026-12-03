@@ -18,6 +18,8 @@ from typing import Any, Optional
 
 from verl import DataProto
 from verl.trainer.distillation import is_distillation_enabled
+from verl.utils import tensordict_utils as tu
+from verl.utils.metric import reduce_metrics
 
 VALIDATION_REWARD_MEAN = "val-aggregate/reward/mean"
 
@@ -55,6 +57,22 @@ def _to_diffusion_worker_tensordict(batch: DataProto):
     for key in [key for key in worker_batch.keys() if key.startswith(MEDIA_ARTIFACT_FIELD_PREFIX)]:
         worker_batch.pop(key)
     return worker_batch
+
+
+def update_diffusion_actor_metrics(worker_group, batch_td) -> dict:
+    """Dispatch prescribed optimizer windows before DP sharding and collect actor metrics."""
+    windows = tu.pop(batch_td, "actor_update_windows", default=None)
+    if windows is None:
+        return tu.get(worker_group.update_actor(batch_td), "metrics")
+
+    metrics = {"optimizer_steps_per_rollout": len(windows)}
+    for indices in windows:
+        window = tu.index_select_tensor_dict(batch_td, indices)
+        tu.assign_non_tensor(window, mini_batch_size=len(indices), global_batch_size=len(indices))
+        worker_metrics = tu.get(worker_group.update_actor(window), "metrics")
+        for key, value in reduce_metrics(worker_metrics).items():
+            metrics.setdefault(key, []).append(value)
+    return metrics
 
 
 OLD_POLICY_DECAY_SCHEDULES = {

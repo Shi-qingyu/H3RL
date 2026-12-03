@@ -43,6 +43,10 @@ class DiffusionLossConfig(BaseConfig):
     mix_beta: float = 0.5
     ref_kl_coef: float = 0.0
     adaptive_weight_min: float = 1e-5
+    # Magnitude of the normalized DiffusionART endpoint direction.
+    art_guidance_gain: float = 1.0
+    # Reference SDE noise level for the ART directional mask.
+    art_reference_noise_level: float = 0.8
     dpo_beta: float = 2000.0
     kl_mask_threshold: float = 1e-5
     add_kl_coefficient: bool = True
@@ -62,6 +66,7 @@ class DiffusionLossConfig(BaseConfig):
             "flow_grpo",
             "flow_dppo",
             "grpo_guard",
+            "diffusion_art",
             "diffusion_nft",
             "omni_nft",
             "dgpo",
@@ -74,6 +79,10 @@ class DiffusionLossConfig(BaseConfig):
         ]
         if self.loss_mode not in valid_modes:
             raise ValueError(f"Invalid diffusion loss_mode: {self.loss_mode}. Must be one of {valid_modes}")
+        if self.loss_mode == "diffusion_art" and not (
+            0 < self.art_guidance_gain < float("inf") and 0 < self.art_reference_noise_level < float("inf")
+        ):
+            raise ValueError("DiffusionART guidance gain and reference noise level must be positive and finite.")
         if self.adv_clip_max <= 0:
             raise ValueError(f"Diffusion adv_clip_max must be positive, got {self.adv_clip_max}.")
         if self.mix_beta <= 0:

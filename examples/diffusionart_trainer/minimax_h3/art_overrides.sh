@@ -1,0 +1,24 @@
+# Sourced by the H3 video-edit recipe and the tiny Ref2VA smoke test.
+art_overrides=(
+    trainer.use_v1=false
+    algorithm.trainer_type=direct_preference
+    algorithm.sample_source=online
+    algorithm.paired_preference=false
+    algorithm.timestep_fraction=1.0
+    actor_rollout_ref.model.external_lib=verl_omni.pipelines.minimax_h3_diffusion_art
+    actor_rollout_ref.model.algorithm=diffusion_art
+    actor_rollout_ref.model.model_type=diffusion_art_model
+    'actor_rollout_ref.model.policy_state_adapters=[default]'
+    actor_rollout_ref.model.lora.merge=false
+    actor_rollout_ref.actor.diffusion_loss.loss_mode=diffusion_art
+    actor_rollout_ref.actor.diffusion_loss.ref_kl_coef=0
+    actor_rollout_ref.actor.use_kl_loss=false
+    actor_rollout_ref.actor.optim.lr=1e-5
+    actor_rollout_ref.actor.ppo_epochs=1
+    actor_rollout_ref.actor.shuffle=false
+    actor_rollout_ref.rollout.rollout_adapter=default
+    actor_rollout_ref.rollout.calculate_log_probs=false
+    actor_rollout_ref.rollout.agent.default_agent_loop=minimax_h3_diffusion_single_turn_agent
+    actor_rollout_ref.rollout.algo.noise_level=0.0
+    actor_rollout_ref.rollout.max_num_seqs=1
+)

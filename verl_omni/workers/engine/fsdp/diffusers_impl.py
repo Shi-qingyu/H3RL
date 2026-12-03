@@ -113,6 +113,8 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
     Supports model sharding, activation/optimizer offloading, LoRA, and sequence parallelism.
     """
 
+    lr_steps_per_rollout = 1
+
     def __init__(
         self,
         model_config: DiffusionModelConfig,
@@ -461,7 +463,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 
         optim_config = self.optimizer_config
 
-        total_steps = optim_config.total_training_steps
+        total_steps = optim_config.total_training_steps * self.lr_steps_per_rollout
         num_warmup_steps = optim_config.lr_warmup_steps
         lr_scheduler_type = optim_config.lr_scheduler_type
         min_lr_ratio = optim_config.min_lr_ratio
@@ -1518,6 +1520,41 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
             "metrics": metrics,
         }
         return loss, output
+
+
+@EngineRegistry.register(model_type="diffusion_art_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu", "xpu"])
+class ARTDiffusersFSDPEngine(NFTDiffusersFSDPEngine):
+    """Replay each ODE state once against the velocity cached during rollout."""
+
+    lr_steps_per_rollout = 2
+
+    def _prepare_timestep_staging(self, data: TensorDict, timesteps_key: str) -> tuple[dict[str, int], list[str]]:
+        step_fields = dict.fromkeys(
+            (timesteps_key, "all_latents", "art_old_velocity", "art_sigmas", "art_next_sigmas"), 1
+        )
+        shared_keys = set(data.keys()) - step_fields.keys()
+        # The shared loop attaches these after planning the CPU-to-device transfers.
+        return step_fields, sorted(shared_keys | {"gradient_accumulation_steps", "sp_size"})
+
+    def forward_step(self, micro_batch: TensorDict, loss_function, forward_only, step):
+        model_inputs, negative_inputs, _ = self.prepare_model_inputs(micro_batch, step)
+        prediction = forward(
+            module=self.module,
+            model_config=self.model_config,
+            model_inputs=model_inputs,
+            negative_model_inputs=negative_inputs,
+        )
+        output = {"forward_prediction": prediction}
+        if loss_function is None:
+            if not forward_only:
+                raise ValueError("DiffusionART training requires a loss function.")
+            loss, metrics = prediction.new_zeros(()), {}
+        else:
+            data = micro_batch.select("art_guidance", "art_feature_sizes", "gradient_accumulation_steps", "sp_size")
+            for key in ("art_old_velocity", "art_sigmas", "art_next_sigmas"):
+                data[key] = micro_batch[key][:, step]
+            loss, metrics = loss_function(model_output=output, data=data, dp_group=self.get_data_parallel_group())
+        return loss, {"model_output": output, "loss": loss.detach().item(), "metrics": metrics}
 
 
 class EngineEvalModeCtx(BaseEngineCtx):

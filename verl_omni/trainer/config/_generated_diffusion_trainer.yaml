@@ -90,6 +90,8 @@ actor_rollout_ref:
       mix_beta: 0.5
       ref_kl_coef: 0.0
       adaptive_weight_min: 1.0e-05
+      art_guidance_gain: 1.0
+      art_reference_noise_level: 0.8
       dpo_beta: 2000.0
       kl_mask_threshold: 1.0e-05
       add_kl_coefficient: true

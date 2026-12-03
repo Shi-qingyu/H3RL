@@ -81,6 +81,7 @@ from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     old_policy_decay,
     skip_old_log_prob,
     track_nonfinite_grad_streak,
+    update_diffusion_actor_metrics,
     validate_distillation_config,
     validation_checkpoint_limit,
 )
@@ -1823,8 +1824,7 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
             vae_scale_factor=self.config.actor_rollout_ref.model.get("vae_scale_factor", 8),
         )
 
-        actor_output = self.actor_rollout_wg.update_actor(batch_td)
-        actor_output = tu.get(actor_output, "metrics")
+        actor_output = update_diffusion_actor_metrics(self.actor_rollout_wg, batch_td)
         actor_output = rename_dict(actor_output, "actor/")
         if (actor_mfu := actor_output.pop("actor/mfu", None)) is not None:
             actor_output["perf/mfu/actor"] = actor_mfu

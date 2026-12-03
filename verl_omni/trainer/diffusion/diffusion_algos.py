@@ -28,6 +28,7 @@ from tensordict import TensorDict
 from verl import DataProto
 from verl.utils import tensordict_utils as tu
 
+from verl_omni.trainer.diffusion.diffusion_art import art_group_guidance, art_velocity_loss, art_window_indices
 from verl_omni.workers.config import DiffusionActorConfig
 
 
@@ -793,6 +794,157 @@ class DPOLoss(DiffusionLossFn):
             sample_level_rewards=data["sample_level_rewards"],
             config=config,
             index=tu.get_non_tensor_data(data, "uid", default=None),
+        )
+        return DiffusionLossResult(loss=loss, metrics=metrics)
+
+
+@register_diffusion_loss("diffusion_art")
+class DiffusionARTLoss(DiffusionLossFn):
+    """Fit the on-policy ODE velocity to frozen, prompt-group endpoint guidance."""
+
+    required_model_output_keys = ("forward_prediction",)
+    required_data_keys = ("art_old_velocity", "art_guidance", "art_sigmas", "art_next_sigmas", "art_feature_sizes")
+
+    @classmethod
+    def validate_trainer_config(cls, config: Any) -> None:
+        """Check the online two-update contract before allocating workers."""
+        super().validate_trainer_config(config)
+        algorithm, actor, rollout = config.algorithm, config.actor_rollout_ref.actor, config.actor_rollout_ref.rollout
+        model = config.actor_rollout_ref.model
+        if (algorithm.trainer_type, algorithm.sample_source) != ("direct_preference", "online"):
+            raise ValueError("DiffusionART requires online direct_preference training.")
+        if (model.algorithm, model.model_type) != ("diffusion_art", "diffusion_art_model"):
+            raise ValueError("DiffusionART requires algorithm=diffusion_art and model_type=diffusion_art_model.")
+        if (
+            rollout.rollout_adapter != "default"
+            or rollout.calculate_log_probs
+            or actor.use_kl_loss
+            or algorithm.get("use_kl_in_reward", False)
+        ):
+            raise ValueError(
+                "DiffusionART requires the current rollout adapter, calculate_log_probs=false and no KL loss."
+            )
+        if actor.ppo_epochs != 1 or actor.shuffle or algorithm.paired_preference:
+            raise ValueError("DiffusionART requires one epoch, shuffle=false and paired_preference=false.")
+        if algorithm.timestep_fraction != 1:
+            raise ValueError("DiffusionART uses every non-final ODE transition; set algorithm.timestep_fraction=1.")
+        if rollout.n < 2 or rollout.n % 2:
+            raise ValueError("DiffusionART requires an even rollout.n of at least two.")
+        if rollout.pipeline.num_inference_steps < 2:
+            raise ValueError("DiffusionART requires at least two ODE transitions.")
+        if actor.strategy not in {"fsdp", "fsdp2"}:
+            raise ValueError("DiffusionART requires an FSDP actor.")
+        if config.trainer.get("use_v1") and config.trainer.v1.get("sync", {}).get("parameter_sync_step", 1) != 1:
+            raise ValueError("On-policy DiffusionART requires trainer.v1.sync.parameter_sync_step=1.")
+        world = config.trainer.nnodes * config.trainer.n_gpus_per_node
+        sp = actor.fsdp_config.ulysses_sequence_parallel_size
+        prompts = config.data.train_batch_size
+        if not config.trainer.get("use_v1"):
+            prompts = config.data.get("gen_batch_size") or prompts
+        window_rows = prompts * rollout.n // 2
+        micro_size = actor.ppo_micro_batch_size_per_gpu
+        if (
+            not micro_size
+            or micro_size < 1
+            or sp < 1
+            or world < 1
+            or world % sp
+            or window_rows % ((world // sp) * micro_size)
+        ):
+            raise ValueError(
+                "Each DiffusionART update window must divide evenly across actor DP ranks and microbatches."
+            )
+
+    @staticmethod
+    @torch.no_grad()
+    def prepare_actor_batch(batch: DataProto, reward_tensor: torch.Tensor, config: Any) -> DataProto:
+        """Freeze per-stream guidance from all K endpoints before either optimizer step."""
+        data = batch.batch
+        states, velocities = data["all_latents"], data["art_old_velocity"]
+        times, sigmas, sizes = data["all_timesteps"], data["art_sigmas"], data["art_feature_sizes"]
+        if velocities.ndim != 3:
+            raise ValueError("DiffusionART expects packed rollout velocities [batch, transitions, features].")
+        rows, steps, width = velocities.shape
+        if steps < 2 or states.shape != (rows, steps + 1, width) or times.shape != (rows, steps):
+            raise ValueError("DiffusionART requires one state per ODE transition plus the final endpoint.")
+        if sigmas.ndim != 3 or sigmas.shape[:2] != (rows, steps) or sizes.shape != (rows, sigmas.shape[-1]):
+            raise ValueError("Every packed stream needs a feature count and a sigma for each transition.")
+        if (
+            not torch.isfinite(sigmas).all()
+            or (sigmas > 1).any()
+            or (sigmas < 0).any()
+            or (sigmas.diff(dim=1) >= 0).any()
+        ):
+            raise ValueError("DiffusionART requires finite, strictly decreasing ODE sigmas in [0, 1].")
+        if (sizes <= 0).any() or (sizes.sum(1) != width).any() or not torch.all(sizes == sizes[:1]):
+            raise ValueError("Use shape-bucketed batches with matching packed stream sizes for DiffusionART.")
+        uids = batch.non_tensor_batch["uid"]
+        order = art_window_indices(uids, config.actor_rollout_ref.rollout.n)
+        groups = defaultdict(list)
+        for index, uid in enumerate(uids):
+            groups[uid].append(index)
+        guidance = torch.empty_like(states[:, -1], dtype=torch.float32)
+        widths = sizes[0].tolist()
+        for indices in groups.values():
+            endpoints = states[indices, -1]
+            rewards = reward_tensor[indices].reshape(len(indices))
+            direction = torch.cat([art_group_guidance(stream, rewards) for stream in endpoints.split(widths, dim=-1)])
+            guidance[indices] = direction
+        data["art_guidance"] = guidance
+        # The last transition only supplies the bounding sigma. Its endpoint was used for covariance.
+        data["all_latents"] = states[:, :-2]
+        data["train_timesteps"] = times[:, :-1]
+        data["art_old_velocity"] = velocities[:, :-1]
+        data["art_next_sigmas"] = sigmas[:, 1:]
+        data["art_sigmas"] = sigmas[:, :-1]
+        del data["all_timesteps"]
+        half = rows // 2
+        batch.meta_info["actor_update_windows"] = [order[:half], order[half:]] if torch.any(guidance) else []
+        return batch
+
+    @classmethod
+    def compute_loss(
+        cls,
+        *,
+        forward_prediction,
+        art_old_velocity,
+        art_guidance,
+        art_sigmas,
+        art_next_sigmas,
+        art_feature_sizes,
+        config,
+    ):
+        """Weight each stream equally regardless of its packed dimension."""
+        widths = art_feature_sizes[0].tolist()
+        losses = []
+        for i, (current, old, direction) in enumerate(
+            zip(
+                forward_prediction.split(widths, dim=-1),
+                art_old_velocity.split(widths, dim=-1),
+                art_guidance.split(widths, dim=-1),
+                strict=True,
+            )
+        ):
+            losses.append(
+                art_velocity_loss(
+                    current,
+                    old,
+                    direction,
+                    art_sigmas[:, i],
+                    art_next_sigmas[:, i],
+                    guidance_gain=config.diffusion_loss.art_guidance_gain,
+                    reference_noise_level=config.diffusion_loss.art_reference_noise_level,
+                    kl_threshold=config.diffusion_loss.kl_mask_threshold,
+                ).mean()
+            )
+        loss = torch.stack(losses).mean()
+        return loss, {"art_loss": loss.detach().item()}
+
+    def __call__(self, *, config, model_output, data) -> DiffusionLossResult:
+        loss, metrics = self.compute_loss(
+            forward_prediction=model_output["forward_prediction"],
+            config=config,
+            **{key: data[key] for key in self.required_data_keys},
         )
         return DiffusionLossResult(loss=loss, metrics=metrics)
 
