@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>视频编辑 · RL 验证结果</title>
+<style>
+:root{color-scheme:light;--ink:#182c2a;--green:#006353;--line:#d3dfda;--muted:#4d655e;--paper:#f4f7f5}*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 Inter,"Noto Sans SC",system-ui,sans-serif}main{max-width:1500px;margin:auto;padding:30px clamp(12px,3.8vw,64px) 48px}h1{font-size:clamp(26px,3.4vw,46px);letter-spacing:-.045em;line-height:1.15;margin:0}header{display:flex;justify-content:space-between;align-items:end;gap:1rem;flex-wrap:wrap}p{margin:6px 0}header p,.meta{color:var(--muted)}select,button{font:inherit;color:inherit;background:white;border:1px solid #a9bdb4;border-radius:7px;padding:5px 10px}button,select{cursor:pointer}button:disabled{opacity:.45;cursor:default}label{font-size:14px}#summary{font-variant-numeric:tabular-nums;font-weight:600;color:var(--green);margin:18px 0}.bar,footer{display:flex;gap:14px;align-items:center;flex-wrap:wrap;border-top:1px solid var(--line);padding:12px 0}.page-nav{margin-left:auto;display:flex;gap:9px;align-items:center;font-size:14px}.sample{background:#fff;border:1px solid var(--line);border-radius:13px;margin:12px 0 22px;overflow:hidden}.intro{padding:14px 20px}.intro h2{font-size:17px;margin:0}.intro p{font-size:14px;margin:4px 0 0;max-width:110ch}.scroll{overflow-x:auto}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));min-width:630px;gap:1px;background:var(--line)}.card{background:white}.card h3{padding:8px 16px;margin:0;background:#eaf0ed;color:#28443b;font-size:14px}.card:last-child h3{background:#d7ebe2;color:#114c3c}.screen{background:#17211f}video{width:100%;height:clamp(210px,29vw,400px);display:block;object-fit:contain}.scores{margin:0;padding:9px 16px 14px;font-variant-numeric:tabular-nums}.scores div{display:flex;align-items:baseline;justify-content:space-between;gap:4px;font-size:13px;color:var(--muted)}.scores div:first-child{font-size:15px;color:var(--ink);font-weight:650;border-bottom:1px solid var(--line);padding-bottom:4px;margin-bottom:4px}dd{margin:0}.reference{padding:12px 16px;color:var(--muted);font-size:13px}.delta{margin-left:6px;font-size:12px;font-weight:600}.gain{color:#006353}.loss{color:#943d2e}[hidden]{display:none!important}
+.row-actions{display:flex;align-items:center;justify-content:space-between;gap:12px}.row-actions button{font-size:14px;color:var(--green);border-color:#9cb7aa}.play-status{color:var(--muted);font-size:13px}
+
+.analysis{margin:20px 0;background:white;border:1px solid var(--line);border-radius:13px;padding:clamp(14px,2vw,25px)}
+.analysis-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+.analysis h2,.analysis h3{margin:0;font-size:20px;line-height:1.3}
+.analysis h3{font-size:15px}.analysis-head span,.analysis-note{font-size:13px;color:var(--muted)}
+.analysis #summary{color:var(--ink);font-size:15px;margin:8px 0 15px}
+.analysis-grid{display:grid;grid-template-columns:minmax(0,3fr) minmax(220px,1.35fr);gap:clamp(16px,3vw,44px);align-items:start}
+.analysis-table{overflow-x:auto}.analysis table{width:100%;border-collapse:collapse;text-align:right;font-size:14px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.analysis th,.analysis td{padding:7px 10px;border-bottom:1px solid var(--line)}
+.analysis th:first-child{text-align:left;padding-left:1px}.analysis th:last-child,.analysis td:last-child{padding-right:1px}
+.analysis thead th{font-size:12px;color:var(--muted);font-weight:600}.analysis tbody th{font-weight:500}.analysis tbody tr:first-child>*{font-weight:700}
+.pairs h3{margin:2px 0 8px}.pair{margin-bottom:14px}.pair p{margin:5px 0;font-size:13px}.pair-track{display:flex;height:8px;border-radius:6px;overflow:hidden;background:var(--paper)}
+.pair-track i:nth-child(1){background:#087560}.pair-track i:nth-child(2){background:#bbc8c2}.pair-track i:nth-child(3){background:#b76349}
+.analysis-note{margin:10px 0 0}
+@media(max-width:830px){.analysis-grid{grid-template-columns:minmax(0,1fr);gap:15px}.analysis .pairs{max-width:530px}.analysis th,.analysis td{padding:7px 6px}}
+
+.train-settings{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:8px 16px;margin:16px 0;padding:12px 16px;background:var(--paper);border-radius:8px}
+.train-settings dt{font-size:13px;color:var(--muted)}
+.train-settings dd{font-size:17px;font-weight:650;font-variant-numeric:tabular-nums}
+.training-log{color:var(--green);font-size:13px;margin-left:auto}
+#train-reward-charts{margin-top:16px}
+.history-controls{display:flex;flex-wrap:wrap;gap:8px 28px;margin-bottom:10px}
+.history-cursor{display:flex;align-items:center;gap:10px;font-size:14px;color:var(--muted)}
+.history-cursor input{width:clamp(84px,18vw,220px);accent-color:var(--green)}
+.history-cursor output{color:var(--ink);font-variant-numeric:tabular-nums}
+.history-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.history-chart{margin:0;padding:12px 12px 8px;background:white;border:1px solid var(--line);border-radius:10px;min-width:0}
+.history-chart figcaption{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 8px;font-size:15px;font-weight:650}
+.history-chart .history-reading{font-size:14px;font-variant-numeric:tabular-nums;color:var(--muted)}
+.history-chart svg{display:block;width:100%;height:auto;cursor:crosshair;touch-action:pan-y}
+.history-chart svg text{fill:var(--muted);font:14px/1.3 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.history-legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:12px;color:var(--muted)}
+.history-legend span{display:inline-flex;align-items:center;gap:3px;font-variant-numeric:tabular-nums}
+.history-legend i{display:inline-block;width:18px;border-top:2px solid currentColor}
+@media(max-width:800px){.history-grid{grid-template-columns:minmax(0,1fr)}}
+
+</style>
+<main><header><div><h1>视频编辑验证结果</h1><p>MiniMax H3 · 480p · 20 步推理</p></div>
+<label>对比模型 <select id="step"></select></label></header>
+<section class="analysis"><h2>验证进度</h2><p id="run-status" role="status">正在读取评分。</p>
+<div class="analysis-table"><table><thead><tr><th>Checkpoint</th><th>已配对</th><th>V6 总分</th><th>RL 总分</th><th>差值</th></tr></thead><tbody id="overview"></tbody></table></div></section>
+<section class="analysis" aria-labelledby="analysis-heading">
+<div class="analysis-head"><h2 id="analysis-heading">Reward 评分分析</h2><span id="coverage"></span></div>
+<p id="summary" aria-live="polite"></p>
+<div id="score-details" class="analysis-grid">
+<div><div class="analysis-table"><table aria-label="相同样本上的验证均分和分差"><thead id="score-head"></thead><tbody id="score-body"></tbody></table></div>
+<p class="analysis-note">总 reward 为三个分项的等权平均。各列仅统计当前已配对的样本。</p></div>
+<div class="pairs"><h3>逐样本总分胜负</h3><div id="pair-results"></div></div>
+</div></section>
+
+<section class="analysis" aria-labelledby="train-history-heading">
+<div class="analysis-head"><h2 id="train-history-heading">训练 Reward 曲线</h2><span id="training-range"></span><a class="training-log" href="train.log">训练日志</a></div>
+
+<p class="analysis-note">每个点表示训练日志中该步的平均得分。浅线是原始均分，深线是 EMA。综合图中的虚线表示三项等权的总 reward。</p>
+<div id="train-reward-charts">
+  <div class="history-controls">
+    <div class="history-cursor">
+      <label for="history-step">查看训练步</label>
+      <input id="history-step" type="range" min="0" value="0" step="1">
+      <output for="history-step"></output>
+    </div>
+    <div class="history-cursor">
+      <label for="history-alpha">EMA 系数 α</label>
+      <input id="history-alpha" type="range" min="0.01" max="1" step="0.01" value="0.10" aria-describedby="ema-help">
+      <output for="history-alpha">0.10</output>
+    </div>
+  </div>
+  <p class="analysis-note" id="ema-help">α 是当前步的权重，值越小，曲线越平滑。</p>
+  <div class="history-grid"></div>
+</div>
+</section>
+
+<div class="bar" id="bar"><label>排序 <select id="sort"><option value="gain" selected>总分提升最多</option><option value="index">样本编号</option><option value="loss">总分下降最多</option></select></label>
+<nav class="page-nav"><button class="prev">上一页</button><span class="position"></span><button class="next">下一页</button></nav></div>
+<p id="notice" role="status"></p><section id="list" aria-label="样本对比"></section>
+<footer id="bottom"><nav class="page-nav"><button class="prev">上一页</button><span class="position"></span><button class="next">下一页</button></nav></footer></main>
+<script>
+'use strict';
+const snapshotPath = '__SNAPSHOT_PATH__';
+let data, followLatest=true;
+const $=id=>document.getElementById(id);
+const fmt=x=>x.toFixed(3);
+const signed=x=>(x>=0?'+':'−')+fmt(Math.abs(x));
+const labels=['总分','指令遵循','源视频保真度','视觉质量'];
+const keys=['score','instruction_following','source_fidelity','visual_quality'];
+const pageSize=4;
+let rows=[],step,page=0;
+function node(tag,txt,cls){const e=document.createElement(tag);if(txt!==undefined)e.textContent=txt;if(cls)e.className=cls;return e}
+function scoreBlock(values,baseline){
+  const dl=node('dl',undefined,'scores');
+  values.forEach((v,i)=>{const line=node('div'),value=node('dd',fmt(v));
+    if(baseline){const d=v-baseline[i];value.append(node('span',signed(d),'delta '+(d<0?'loss':'gain')))}
+    line.append(node('dt',labels[i]),value);dl.append(line)});
+  return dl;
+}
+function card(label,path,values,base){
+ const box=node('div',undefined,'card'),screen=node('div',undefined,'screen');
+ const v=node('video');v.controls=true;v.playsInline=true;v.preload='metadata';v.setAttribute('aria-label',label);
+ v.src=path;screen.append(v);
+ box.append(node('h3',label),screen,values?scoreBlock(values,base):node('p','源视频作为参照，无评分。','reference'));
+ return box;
+}
+function groupPlayback(grid, status){
+ const videos=Array.from(grid.querySelectorAll('video'));
+ const button=node('button','同时播放');
+ button.type='button';
+ let playing=false,attempt=0;
+ function pauseGroup(){
+   playing=false;
+   attempt++;
+   videos.forEach(video=>video.pause());
+   button.textContent='同时播放';
+ }
+ for(const video of videos){
+   video.addEventListener('pause',()=>{if(playing && video.paused)pauseGroup()});
+   video.addEventListener('ended',()=>{if(playing && video.ended)pauseGroup()});
+ }
+ button.onclick=async()=>{
+   if(playing){pauseGroup();return}
+   const source=videos[0];
+   const time=videos.some(v=>v.ended || v.duration<=source.currentTime)?0:source.currentTime;
+   const current=++attempt;
+   playing=true;
+   status.textContent='';
+   button.textContent='同时暂停';
+   try{
+     for(const video of videos){video.currentTime=time;video.playbackRate=source.playbackRate}
+     await Promise.all(videos.map(video=>video.play()));
+     if(current!==attempt)return;
+     // A slower stream may have started later while buffering.
+     for(const video of videos.slice(1)){
+       if(Math.abs(video.currentTime-source.currentTime)>0.08)video.currentTime=source.currentTime;
+     }
+   }catch(error){
+     if(current!==attempt)return;
+     pauseGroup();
+     status.textContent='本行视频未能一起播放，请检查视频加载情况后重试。';
+   }
+ };
+ return button;
+}
+function sample(r){
+ const article=node('article',undefined,'sample'),intro=node('div',undefined,'intro');
+ const actions=node('div',undefined,'row-actions'),status=node('span',undefined,'play-status');
+ status.setAttribute('role','status');
+ const scroll=node('div',undefined,'scroll'),grid=node('div',undefined,'grid');
+ grid.append(card('源视频',r.source),card('V6 SFT',r.sft,r.a),card('RL · 第 '+step+' 步',r.rl,r.b,r.a));
+ actions.append(node('h2','样本 '+String(r.i).padStart(3,'0')),groupPlayback(grid,status));
+ intro.append(actions,node('p',r.instruction),status);
+ scroll.append(grid);article.append(intro,scroll);return article;
+}
+function clearVideos(){for(const v of $('list').querySelectorAll('video')){v.pause();v.removeAttribute('src');v.load()}$('list').replaceChildren()}
+const scoreFmt=value=>value.toFixed(4);
+const difference=value=>(value<0?'−':value>0?'+':'')+scoreFmt(Math.abs(value));
+function addPairResult(reference,baseScores){
+ const counts=[0,0,0];
+ rows.forEach((row,i)=>{
+   const delta=row.b[0]-baseScores[i][0];
+   counts[Math.abs(delta)<1e-9?1:delta>0?0:2]++;
+ });
+ const group=node('div',undefined,'pair');
+ group.append(node('p','第 '+step+' 步对 '+reference+'　'+counts[0]+' 胜 / '+counts[1]+' 平 / '+counts[2]+' 负'));
+ const track=node('div',undefined,'pair-track');
+ track.setAttribute('aria-hidden','true');
+ counts.forEach(count=>{const segment=node('i');segment.style.width=(100*count/rows.length)+'%';track.append(segment)});
+ group.append(track);$('pair-results').append(group);
+}
+function renderAnalysis(){
+ const n=rows.length,total=data.total;
+ $('coverage').textContent='第 '+step+' 步 · '+n+' / '+total+' 条已配对'+(n<total?' · 阶段结果':'');
+ $('score-details').hidden=!n;
+ for(const id of ['score-head','score-body','pair-results'])$(id).replaceChildren();
+ if(!n){$('summary').textContent='尚无可比较的评分。';return}
+ const policies=[{name:'V6 SFT',scores:rows.map(r=>r.a)}];
+ policies.push({name:'第 '+step+' 步',scores:rows.map(r=>r.b)});
+ const means=policies.map(p=>keys.map((_,k)=>p.scores.reduce((v,a)=>v+a[k],0)/n));
+ const selected=means[means.length-1],references=policies.slice(0,-1);
+ const header=node('tr');
+ for(const label of ['指标',...policies.map(p=>p.name),...references.map(p=>'相对 '+p.name)]){
+   const cell=node('th',label);cell.scope='col';header.append(cell);
+ }
+ $('score-head').append(header);
+ labels.forEach((label,k)=>{
+   const tr=node('tr'),name=node('th',k===0?'总 reward':label);name.scope='row';tr.append(name);
+   means.forEach(scores=>tr.append(node('td',scoreFmt(scores[k]))));
+   references.forEach((p,i)=>{const d=selected[k]-means[i][k];tr.append(node('td',difference(d),d<0?'loss':d>0?'gain':''))});
+   $('score-body').append(tr);
+ });
+ const ref=references.length-1;
+ const changes=[1,2,3].map(k=>({name:labels[k],v:selected[k]-means[ref][k]})).sort((a,b)=>b.v-a.v);
+ let note='第 '+step+' 步平均总分 '+scoreFmt(selected[0])+'，相对 '+policies[ref].name+' 为 '+difference(selected[0]-means[ref][0])+'。';
+ if(changes[0].v>0)note+=' 提升最多的是'+changes[0].name+'（'+difference(changes[0].v)+'）。';
+ if(changes[2].v<0)note+=' 降幅最大的是'+changes[2].name+'（'+difference(changes[2].v)+'）。';
+ $('summary').textContent=note;
+ references.forEach(p=>addPairResult(p.name,p.scores));
+}
+function render(){
+ clearVideos();renderAnalysis();
+ if(!rows.length){$('bar').hidden=$('bottom').hidden=true;$('notice').textContent='';return}
+ const compare=(a,b)=>(a.b[0]-a.a[0])-(b.b[0]-b.a[0]);
+ const ordered=[...rows].sort((a,b)=>($('sort').value==='gain'?compare(b,a):$('sort').value==='loss'?compare(a,b):0)||a.i-b.i);
+ const start=page*pageSize,end=Math.min(start+pageSize,rows.length);
+ ordered.slice(start,end).forEach(r=>$('list').append(sample(r)));
+ document.querySelectorAll('.position').forEach(e=>e.textContent=(page+1)+' / '+Math.ceil(rows.length/pageSize)+' 页');
+ document.querySelectorAll('.prev').forEach(e=>e.disabled=page===0);
+ document.querySelectorAll('.next').forEach(e=>e.disabled=end===rows.length);
+ $('notice').textContent='';$('bar').hidden=$('bottom').hidden=false;
+}
+document.querySelectorAll('.prev,.next').forEach(el=>el.onclick=()=>{page+=el.classList.contains('next')?1:-1;render();window.scrollTo(0,0)});
+$('sort').onchange=()=>{page=0;render()};
+$('step').onchange=()=>{ followLatest=false; step=Number($('step').value); page=0; showRows(); };
+function showRows(){
+  rows=data.results[step].map(r=>({...data.baseline[r.i],...r}));
+  page=Math.min(page,Math.max(0,Math.ceil(rows.length/pageSize)-1));
+  render();
+}
+const chartTemplate=$('train-reward-charts').cloneNode(true);
+window.receiveValidation=function(snapshot){
+  if(data && snapshot.version===data.version)return;
+  const previous=data, previousStep=step;
+  data=snapshot;
+  if(!previous){
+    for(const n of data.steps)$('step').add(new Option('SFT / RL 第 '+n+' 步',n));
+  }
+  if(followLatest)step=data.current || data.steps[0];
+  $('step').value=String(step);
+  if(step!==previousStep)page=0;
+  $('run-status').textContent=data.status;
+  $('overview').replaceChildren();
+  for(const n of data.steps){
+    const pairs=data.results[n],count=pairs.length;
+    const rl=count && pairs.reduce((v,r)=>v+r.b[0],0)/count;
+    const sft=count && pairs.reduce((v,r)=>v+data.baseline[r.i].a[0],0)/count;
+    const tr=node('tr');
+    for(const value of [n,count+' / '+data.total,count?scoreFmt(sft):'—',count?scoreFmt(rl):'—',count?difference(rl-sft):'—'])tr.append(node('td',value));
+    $('overview').append(tr);
+  }
+  if(!previous || previousStep!==step || previous.results[step].length!==data.results[step].length)showRows();
+  const points=data.history;
+  if(!previous || previous.history.length!==points.length){
+    $('train-reward-charts').replaceWith(chartTemplate.cloneNode(true));
+    $('training-range').textContent=points.length?'第 '+points[0].step+'–'+points[points.length-1].step+' 步':'';
+    renderTraining(points);
+  }
+};
+function refresh(){
+  const script=document.createElement('script');
+  script.src=snapshotPath+'?t='+Date.now();
+  script.onload=()=>{script.remove();if(!data || !data.finished)setTimeout(refresh,10000)};
+  script.onerror=()=>{script.remove();$('run-status').textContent='暂时无法读取最新评分，10 秒后重试。';setTimeout(refresh,10000)};
+  document.head.append(script);
+}
+refresh();
+function renderTraining(points){
+  const root=$('train-reward-charts');
+  if(!points.length){root.textContent='尚无已记录的训练 reward。';return;}
+  const metrics = [
+    {key:'instruction_following', label:'指令遵循', color:'#006758'},
+    {key:'source_fidelity', label:'源视频保真度', color:'#a54b18'},
+    {key:'visual_quality', label:'视觉质量', color:'#73539c'},
+    {key:'score', label:'总 reward', color:'#223b4a', dash:'5 3'}
+  ];
+  const grid = root.querySelector('.history-grid');
+  const slider = root.querySelector('#history-step');
+  const stepText = root.querySelector('output[for="history-step"]');
+  const alphaInput = root.querySelector('#history-alpha');
+  const alphaText = root.querySelector('output[for="history-alpha"]');
+  const drawings = [];
+  let smoothedPoints = [];
+  const first = points[0].step, last = points[points.length - 1].step;
+  const left = 48, right = 490, top = 22, bottom = 158, svgWidth = 520;
+  const values = points.flatMap(p => metrics.map(m => p[m.key])).filter(Number.isFinite);
+  if (!values.length) { root.textContent = '尚无有效的训练 reward。'; return; }
+  function niceStep(span) {
+    const power = 10 ** Math.floor(Math.log10(span));
+    return ([1, 2, 2.5, 5, 10].find(d => d * power >= span) || 10) * power;
+  }
+  const min = Math.min(...values), max = Math.max(...values);
+  const dy = niceStep((max - min || 1) / 4);
+  const floor = Math.floor(min / dy) * dy;
+  const ceil = Math.max(floor + dy, Math.ceil(max / dy) * dy);
+  const x = value => last === first ? (left + right)/2 : left + (value-first)*(right-left)/(last-first);
+  const y = value => bottom - (value-floor)*(bottom-top)/(ceil-floor);
+  const svgNode = (tag, attrs) => {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    Object.entries(attrs).forEach(([k,v]) => el.setAttribute(k,v));
+    return el;
+  };
+  function text(svg, px, py, content, anchor) {
+    const el = svgNode('text', {x:px, y:py, 'text-anchor':anchor});
+    el.textContent = content;
+    svg.append(el);
+  }
+  function linePath(metric, rows) {
+    let s = '', prior;
+    for (const p of rows) {
+      if (!Number.isFinite(p[metric])) { prior = undefined; continue; }
+      const command = prior === undefined ? 'M' : 'L';
+      s += command + x(p.step).toFixed(2) + ' ' + y(p[metric]).toFixed(2);
+      prior = p.step;
+    }
+    return s;
+  }
+  function updateSmoothing() {
+    const alpha = Number(alphaInput.value);
+    alphaText.textContent = alpha.toFixed(2);
+    const previous = {};
+    smoothedPoints = points.map(point => {
+      const row = {step: point.step};
+      for (const {key} of metrics) {
+        const raw = point[key];
+        if (Number.isFinite(raw)) {
+          previous[key] = Number.isFinite(previous[key]) ? alpha * raw + (1 - alpha) * previous[key] : raw;
+          row[key] = previous[key];
+        } else {
+          delete previous[key];
+        }
+      }
+      return row;
+    });
+    for (const {markers} of drawings) {
+      for (const {metric, emaPath} of markers) {
+        emaPath.setAttribute('d', linePath(metric.key, smoothedPoints));
+      }
+    }
+    select(Number(slider.value));
+  }
+  const xTicks = [first];
+  if (last !== first) {
+    const dx = Math.max(1, Math.ceil(niceStep((last-first)/5)));
+    for (let t = Math.ceil(first/dx)*dx; t < last; t += dx) {
+      if (x(t)-x(first)>32 && x(last)-x(t)>32) xTicks.push(t);
+    }
+    xTicks.push(last);
+  }
+  function select(index) {
+    slider.value = index;
+    const p = points[index];
+    slider.setAttribute('aria-valuetext', '第 '+p.step+' 步');
+    stepText.textContent = '第 '+p.step+' 步';
+    for (const {guide, markers} of drawings) {
+      guide.setAttribute('x1',x(p.step));
+      guide.setAttribute('x2',x(p.step));
+      for (const {metric, dot, value} of markers) {
+        const raw = p[metric.key];
+        const ema = smoothedPoints[index][metric.key];
+        const rawText = Number.isFinite(raw) ? raw.toFixed(3) : '—';
+        const emaText = Number.isFinite(ema) ? ema.toFixed(3) : '—';
+        value.textContent = '原始 ' + rawText + ' · EMA ' + emaText;
+        dot.setAttribute('visibility',Number.isFinite(ema)?'visible':'hidden');
+        dot.setAttribute('cx',x(p.step));
+        if (Number.isFinite(ema)) dot.setAttribute('cy',y(ema));
+      }
+    }
+  }
+  function selectAtPointer(event) {
+    const box = event.currentTarget.getBoundingClientRect();
+    const px = (event.clientX-box.left)*svgWidth/box.width;
+    const step = first + (px-left)*(last-first)/(right-left);
+    let i = 0;
+    while (i+1<points.length && Math.abs(points[i+1].step-step)<Math.abs(points[i].step-step)) i++;
+    select(i);
+  }
+  function addChart(title, series) {
+    const figure = document.createElement('figure'); figure.className = 'history-chart';
+    const caption = document.createElement('figcaption'); caption.textContent = title;
+    const svg = svgNode('svg',{viewBox:'0 0 520 204',role:'img','aria-label':title+'，横轴为训练步，纵轴为每步平均得分'});
+    const legend = document.createElement('div'); legend.className = 'history-legend';
+    text(svg,left,15,'每步均分','start');
+    for (let t=floor; t<=ceil+dy*0.001; t+=dy) {
+      svg.append(svgNode('line',{x1:left,x2:right,y1:y(t),y2:y(t),stroke:'#dce5e1'}));
+      text(svg,left-7,y(t)+4,String(Number(t.toFixed(3))),'end');
+    }
+    for (const tick of xTicks) text(svg,x(tick),178,tick,'middle');
+    text(svg,(left+right)/2,198,'训练步','middle');
+    const guide = svgNode('line',{x1:left,x2:left,y1:top,y2:bottom,stroke:'#72847d','stroke-dasharray':'2 3'});
+    svg.append(guide);
+    for (const m of series) {
+      svg.append(svgNode('path',{d:linePath(m.key, points),fill:'none',stroke:m.color,'stroke-width':1.2,opacity:0.28,'stroke-linejoin':'round','stroke-dasharray':m.dash||'none'}));
+    }
+    const markers = series.map(metric => {
+      const emaPath = svgNode('path',{fill:'none',stroke:metric.color,'stroke-width':2.4,'stroke-linejoin':'round','stroke-dasharray':metric.dash||'none'});
+      const dot = svgNode('circle',{r:3.3,fill:metric.color,stroke:'white','stroke-width':1});
+      const value = document.createElement('b');
+      if (series.length===1) { value.className='history-reading'; caption.append(value); }
+      else {
+        const item=document.createElement('span'), swatch=document.createElement('i');
+        swatch.style.color=metric.color;
+        if(metric.dash) swatch.style.borderTopStyle='dashed';
+        item.append(swatch,metric.label+' ',value); legend.append(item);
+      }
+      svg.append(emaPath,dot);
+      return {metric,dot,value,emaPath};
+    });
+    svg.addEventListener('pointermove',selectAtPointer);
+    svg.addEventListener('pointerdown',selectAtPointer);
+    figure.append(caption,svg);
+    if (series.length>1) figure.append(legend);
+    grid.append(figure);
+    drawings.push({guide,markers});
+  }
+  for (const m of metrics.slice(0,3)) addChart(m.label,[m]);
+  addChart('各维度与总 reward',metrics);
+  slider.max = points.length-1;
+  slider.addEventListener('input',() => select(Number(slider.value)));
+  slider.value = points.length-1;
+  alphaInput.addEventListener('input', updateSmoothing);
+  updateSmoothing();
+}
+</script>
+
+</html>

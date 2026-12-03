@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
@@ -118,6 +119,7 @@ def _generate_and_score(
     *,
     sft: bool = False,
     output_short_edge: int | None = None,
+    on_progress=None,
 ) -> None:
     running = []
     try:
@@ -175,6 +177,8 @@ def _generate_and_score(
                 )
             running.append((process, log_path))
         while True:
+            if on_progress is not None:
+                on_progress()
             statuses = [process.poll() for process, _ in running]
             for (_, log_path), status in zip(running, statuses, strict=True):
                 if status not in (None, 0):
@@ -237,6 +241,7 @@ def _evaluate_checkpoint(
     source_dir: Path | None = None,
     *,
     sft: bool = False,
+    on_progress=None,
 ) -> None:
     print(f"Offline validation: {output}", flush=True)
     config = _validation_config(args, checkpoint, indices, groups, health, sft=sft)
@@ -265,7 +270,8 @@ def _evaluate_checkpoint(
                 check=True,
             )
         _generate_and_score(
-            args, output, adapter, groups, source_dir, sft=sft, output_short_edge=args.output_short_edge
+            args, output, adapter, groups, source_dir, sft=sft, output_short_edge=args.output_short_edge,
+            on_progress=on_progress,
         )
     summary = {**config, **_aggregate(output, indices, groups)}
     pending = output / "summary.json.tmp"
@@ -297,6 +303,7 @@ def main() -> None:
     parser.add_argument("--gpus", type=_gpu_pairs, default="1,2,3,4,5,6", help="Four or six local GPUs in TP pairs.")
     parser.add_argument("--compare-sft", action="store_true", help="Also score the warm-start SFT on the same rows.")
     parser.add_argument("--reuse-sft", type=Path, help="Use a completed v6_sft directory for --compare-sft.")
+    parser.add_argument("--live-html", action="store_true", help="Publish RUN_DIR/validation.html during the sweep.")
     parser.add_argument("--output-short-edge", type=int, help="Set the generated video's short edge.")
     parser.add_argument("--reward-gpu", type=int, default=7, help="Local GPU for the sweep's dedicated reward model.")
     parser.add_argument("--reward-python", type=Path, help="Python executable in the VideoReward environment.")
@@ -312,6 +319,8 @@ def main() -> None:
     parser.add_argument("--reference-image-short-edge", type=int, default=2048)
     parser.add_argument("--attention-backend", default="TORCH_SDPA")
     args = parser.parse_args()
+    if args.live_html and not args.reuse_sft:
+        parser.error("--live-html requires --reuse-sft")
     if args.reuse_sft and not args.compare_sft:
         parser.error("--reuse-sft requires --compare-sft")
     path = args.checkpoint.resolve()
@@ -348,6 +357,7 @@ def main() -> None:
 
         health = _reward_health(args.reward_url)
         completed = []
+        page = None
         policies = [("v6_sft", args.template.resolve()), *((ckpt.name, ckpt) for ckpt in checkpoints)]
         for policy, weights in policies:
             policy_dir = output / policy
@@ -369,16 +379,36 @@ def main() -> None:
                             raise FileNotFoundError(media)
                 policy_dir.symlink_to(os.path.relpath(baseline, output), target_is_directory=True)
                 print(f"Reusing {len(indices)} SFT scores and videos from {baseline}", flush=True)
+                if args.live_html:
+                    from .live_validation_page import LiveValidationPage
+
+                    page = LiveValidationPage(run_dir, output, checkpoints, baseline)
+                    print(f"Live validation page: {run_dir / 'validation.html'}", flush=True)
             else:
                 policy_dir.mkdir()
-                _evaluate_checkpoint(
-                    args, weights, policy_dir, indices, groups, health, output / "sources", sft=policy == "v6_sft"
-                )
+                progress = None
+                if page is not None:
+                    step = int(weights.name.removeprefix("global_step_"))
+                    progress = partial(page.refresh, step, f"正在评测第 {step} 步。")
+                    progress(force=True)
+                try:
+                    _evaluate_checkpoint(
+                        args, weights, policy_dir, indices, groups, health, output / "sources",
+                        sft=policy == "v6_sft", on_progress=progress,
+                    )
+                except BaseException:
+                    if page is not None:
+                        page.refresh(step, f"第 {step} 步评测中断，请查看该步的 group 日志。", force=True, finished=True)
+                    raise
+                if progress is not None:
+                    progress(force=True)
             completed.append(policy_dir)
             summarize_offline_validation(output, completed)
         pointer = output / ".latest_complete.json.tmp"
         pointer.write_text(json.dumps({"run": output.name}) + "\n")
         pointer.replace(root / "latest_complete.json")
+        if page is not None:
+            page.refresh(step, "全部 checkpoint 已完成。", force=True, finished=True)
         print(f"Validation means and paired scores: {output / 'reward_trend.csv'}, {output / 'paired_samples.csv'}")
         return
     if not sweep:
