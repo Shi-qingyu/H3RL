@@ -55,6 +55,8 @@
 
 ## 快速上手 🚀
 
+本仓库当前使用的 [MiniMax-H3 480p 视频编辑 RL 训练指南](docs/start/h3_video_edit_480p_zh.md) 包含环境安装、V6 数据准备、启动命令和超参数。
+
 访问我们的[官方文档](https://verl-omni.readthedocs.io/en/latest/index.html)查阅详细教程：
 
 - [安装指南](https://verl-omni.readthedocs.io/en/latest/start/install.html)

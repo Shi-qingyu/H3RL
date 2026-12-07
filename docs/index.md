@@ -33,6 +33,7 @@ start/install_rocm.md
 start/install_xpu.md
 start/models.md
 start/flowgrpo_quickstart.md
+start/h3_video_edit_480p_zh.md
 start/diffusion_v1.md
 start/multi_node_training.md
 start/model_merger.md
