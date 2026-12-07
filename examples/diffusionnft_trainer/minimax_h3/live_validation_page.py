@@ -21,6 +21,8 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+from .summarize_offline_validation import _read_scored_row
+
 METRICS = ("score", "instruction_following", "source_fidelity", "visual_quality")
 TRAIN_KEYS = ("critic/rewards/mean", *(f"critic/reward/video_edit/{k}/mean" for k in METRICS[1:]))
 
@@ -62,10 +64,13 @@ class LiveValidationPage:
         self.last_state = None
         self.log_stamp = -1
         self.history = []
-        self.version = 0
         # Expose the baseline's archived sources and videos under the new run's HTTP root.
         media_root = sweep / "baseline_validation"
-        media_root.symlink_to(baseline.parent, target_is_directory=True)
+        if media_root.is_symlink():
+            if media_root.resolve() != baseline.parent.resolve():
+                raise ValueError(f"Existing baseline link {media_root} points to {media_root.resolve()}")
+        else:
+            media_root.symlink_to(baseline.parent, target_is_directory=True)
         summary = json.loads((baseline / "summary.json").read_text())
         for sample in summary["samples"]:
             report = baseline / sample["report"]
@@ -83,7 +88,10 @@ class LiveValidationPage:
                 "sft": self._url(media_root / video),
                 "a": [r[k] for k in METRICS],
             }
-        self.refresh(None, "已载入 V6 基线，等待第一个 checkpoint。", force=True)
+        for step in self.steps:
+            self._read_step(step)
+        status = "已载入已有评测结果，准备续跑。" if any(self.results.values()) else "已载入 V6 基线，等待第一个 checkpoint。"
+        self.refresh(None, status, force=True)
         template = Path(__file__).with_name("validation_dashboard.html").read_text()
         _publish(run / "validation.html", template.replace("__SNAPSHOT_PATH__", self._url(self.snapshot)))
 
@@ -94,6 +102,23 @@ class LiveValidationPage:
     def _identity(row: dict) -> tuple:
         return tuple(row[k] for k in ("sample_id", "seed", "source_video", "prompt", "rollout_shape"))
 
+    def _read_step(self, step: int) -> None:
+        results = self.results[step]
+        if len(results) == len(self.baseline):
+            return
+        for path in (self.sweep / f"global_step_{step}").glob("group_*/row_*.json"):
+            i = int(path.stem.removeprefix("row_"))
+            if i in results:
+                continue
+            row = _read_scored_row(path, i, step)
+            if row is None:
+                continue
+            if self._identity(row) != self.identities.get(i):
+                raise ValueError(f"Validation sample differs from the V6 baseline: {path}")
+            results[i] = {
+                "i": i, "rl": self._url(path.parent / row["generated_video"]), "b": [row[k] for k in METRICS],
+            }
+
     def refresh(self, step: int | None, status: str, *, force: bool = False, finished: bool = False) -> None:
         """Publish new pairs at most every ten seconds during inference."""
         now = time.monotonic()
@@ -101,16 +126,7 @@ class LiveValidationPage:
             return
         self.last_poll = now
         if step is not None:
-            for path in (self.sweep / f"global_step_{step}").glob("group_*/row_*.json"):
-                i = int(path.stem.removeprefix("row_"))
-                if i in self.results[step]:
-                    continue
-                r = json.loads(path.read_text())
-                if r["row_index"] != i or r["step"] != step or self._identity(r) != self.identities.get(i):
-                    raise ValueError(f"Validation sample differs from the V6 baseline: {path}")
-                self.results[step][i] = {
-                    "i": i, "rl": self._url(path.parent / r["generated_video"]), "b": [r[k] for k in METRICS],
-                }
+            self._read_step(step)
         log = self.run / "train.log"
         stamp = log.stat().st_mtime_ns if log.is_file() else 0
         if stamp != self.log_stamp:
@@ -119,9 +135,8 @@ class LiveValidationPage:
         state = (step, status, finished, stamp, sum(map(len, self.results.values())))
         if state == self.last_state:
             return
-        self.version += 1
         payload = {
-            "version": self.version, "current": step, "status": status, "finished": finished,
+            "version": str(time.time_ns()), "current": step, "status": status, "finished": finished,
             "steps": self.steps, "total": len(self.baseline), "baseline": self.baseline, "history": self.history,
             "results": {k: list(v.values()) for k, v in self.results.items()},
         }

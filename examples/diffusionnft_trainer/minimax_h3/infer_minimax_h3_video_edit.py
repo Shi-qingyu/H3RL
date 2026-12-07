@@ -187,6 +187,7 @@ def main() -> None:
         help="Preview with training rollout dimensions and prompt processing, trimming MP4s to the source timeline.",
     )
     parser.add_argument("--validation-indices", type=_validation_indices, help="Comma-separated held-out row indices.")
+    parser.add_argument("--resume-validation", action="store_true", help="Write missing rows into an existing group.")
     parser.add_argument("--validation-source-dir", type=Path, help="Shared directory for validation input videos.")
     parser.add_argument("--validation-sft", action="store_true", help="Score the prepared pre-RL SFT baseline.")
     parser.add_argument("--validation-output-short-edge", type=int, help="Scale each validation canvas to this edge.")
@@ -211,6 +212,8 @@ def main() -> None:
         parser.error("Use --validation-indices and --reward-url together.")
     if args.validation_source_dir is not None and not validate:
         parser.error("--validation-source-dir requires --validation-indices.")
+    if args.resume_validation and not validate:
+        parser.error("--resume-validation requires --validation-indices.")
     if validate and (args.base_only or args.lora_path is None):
         parser.error("Offline validation requires --lora-path pointing to the selected adapter.")
     if any(not math.isfinite(w) or w < 0 for w in args.score_weights) or not 0 < sum(args.score_weights) < math.inf:
@@ -271,8 +274,13 @@ def main() -> None:
         raise ValueError(f"Row {max(indices)} exceeds the dataset size ({table.num_rows}).")
     rows = table.take(list(indices)).to_pylist()
 
-    output_dir.mkdir(parents=True, exist_ok=False)
-    (output_dir / "videos").mkdir()
+    output_dir.mkdir(parents=True, exist_ok=args.resume_validation)
+    (output_dir / "videos").mkdir(exist_ok=args.resume_validation)
+    if args.resume_validation:
+        for index in indices:
+            report = output_dir / f"row_{index}.json"
+            if report.exists():
+                raise FileExistsError(f"Row {index} already has a validation report: {report}")
     if rollout_geometry:
         from transformers import AutoTokenizer
 
@@ -295,7 +303,9 @@ def main() -> None:
         "minimum_generation_request_frames": 1,
         "selected_samples": count,
     }
-    (output_dir / "run_config.json").write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
+    config_path = output_dir / "run_config.json"
+    if not (args.resume_validation and config_path.exists()):
+        config_path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
     policy_name = "h3-rl-v6" if validate and not args.validation_sft else "h3-sft-v6"
     lora_request = LoRARequest(policy_name, 1, str(lora_path)) if lora_path else None
     print(f"Generating {count} samples into {output_dir}", flush=True)

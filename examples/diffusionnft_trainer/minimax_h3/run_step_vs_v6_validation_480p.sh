@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Optional positional step numbers precede any validator options.
+# Use --all-steps or pass positional step numbers before the validator options.
 steps=()
-while (( $# )) && [[ $1 != --* ]]; do
-    [[ $1 =~ ^(0|[1-9][0-9]*)$ ]] || { echo "Expected a numeric checkpoint step, got '$1'." >&2; exit 2; }
-    steps+=("$1")
+if [[ ${1:-} == --all-steps ]]; then
     shift
-done
-if (( ${#steps[@]} == 0 )); then
-    steps=(70 80 90 100 110)
+else
+    while (( $# )) && [[ $1 != --* ]]; do
+        [[ $1 =~ ^(0|[1-9][0-9]*)$ ]] || { echo "Expected a numeric checkpoint step, got '$1'." >&2; exit 2; }
+        steps+=("$1")
+        shift
+    done
+    if (( ${#steps[@]} == 0 )); then
+        steps=(70 80 90 100 110)
+    fi
 fi
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -17,13 +21,15 @@ cd -- "$script_dir/../../.."
 source "$script_dir/video_edit_v6.env"
 run_dir="${RUN_DIR:-$V6_OUTPUT_DIR/rl_480p_32gpu_newreward_20261124_193524_lV1qMu}"
 
-target=("$run_dir" --steps "${steps[@]}")
+target=("$run_dir")
 output_root="$run_dir/validation_sweep_vs_v6_480p"
 default_gpu_count=6
 if (( ${#steps[@]} == 1 )); then
     target=("$run_dir/checkpoints/global_step_${steps[0]}")
     output_root="$run_dir/validation_step${steps[0]}_vs_v6_480p"
     if [[ ${steps[0]} == 60 ]]; then default_gpu_count=4; fi
+elif (( ${#steps[@]} )); then
+    target+=(--steps "${steps[@]}")
 fi
 gpu_count=${VALIDATION_GPU_COUNT:-$default_gpu_count}
 [[ $gpu_count == 4 || $gpu_count == 6 ]] || { echo "Expected 4 or 6 inference GPUs." >&2; exit 2; }

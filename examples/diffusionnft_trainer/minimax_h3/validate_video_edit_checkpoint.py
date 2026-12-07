@@ -14,6 +14,7 @@
 """Evaluate one H3 checkpoint or compare a training run's saved policies on fixed validation rows."""
 
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -24,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -32,8 +34,9 @@ from urllib.request import ProxyHandler, build_opener
 import numpy as np
 import pyarrow.parquet as pq
 
+from .summarize_offline_validation import METRICS, _read_scored_row
+
 PACKAGE = "examples.diffusionnft_trainer.minimax_h3"
-METRICS = ("score", "instruction_following", "source_fidelity", "visual_quality")
 
 
 def _gpu_pairs(gpus: str) -> list[str]:
@@ -120,6 +123,7 @@ def _generate_and_score(
     sft: bool = False,
     output_short_edge: int | None = None,
     on_progress=None,
+    resume: bool = False,
 ) -> None:
     running = []
     try:
@@ -165,8 +169,10 @@ def _generate_and_score(
                 command.append("--validation-sft")
             if output_short_edge is not None:
                 command.extend(["--validation-output-short-edge", str(output_short_edge)])
+            if resume:
+                command.append("--resume-validation")
             print(f"GPU {gpu_pair}: rows {rows}, log {log_path}", flush=True)
-            with log_path.open("w") as log:
+            with log_path.open("a" if resume else "w") as log:
                 process = subprocess.Popen(
                     command,
                     stdin=subprocess.DEVNULL,
@@ -231,6 +237,15 @@ def _validation_config(args, checkpoint, indices, groups, health, *, sft):
     }
 
 
+def _check_resume_config(saved: dict, expected: dict, output: Path, *, partial: bool) -> None:
+    ignored = {"gpu_pairs", "reward_url"}
+    if not partial:
+        ignored.add("rows_by_group")
+    for field, value in expected.items():
+        if field not in ignored and (field not in saved or saved[field] != value):
+            raise ValueError(f"Cannot resume {output}: {field} differs from the saved validation configuration.")
+
+
 def _evaluate_checkpoint(
     args: argparse.Namespace,
     checkpoint: Path,
@@ -242,37 +257,60 @@ def _evaluate_checkpoint(
     *,
     sft: bool = False,
     on_progress=None,
+    resume: bool = False,
 ) -> None:
     print(f"Offline validation: {output}", flush=True)
     config = _validation_config(args, checkpoint, indices, groups, health, sft=sft)
-    (output / "run_config.json").write_text(json.dumps(config, indent=2) + "\n")
-    with tempfile.TemporaryDirectory(prefix="weights_", dir=output) as work:
-        adapter = args.template
-        if not sft:
-            adapter = Path(work) / "adapter"
-            export_env = _worker_env("")
-            export_env.setdefault("OMP_NUM_THREADS", "4")
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    f"{PACKAGE}.export_video_edit_rl_adapter",
-                    "--actor-dir",
-                    str(checkpoint / "actor"),
-                    "--adapter",
-                    args.adapter,
-                    "--template",
-                    str(args.template),
-                    "--output-dir",
-                    str(adapter),
-                ],
-                env=export_env,
-                check=True,
+    config_path = output / "run_config.json"
+    remaining = groups
+    if resume and config_path.is_file():
+        _check_resume_config(json.loads(config_path.read_text()), config, output, partial=True)
+        step = 0 if sft else int(checkpoint.name.removeprefix("global_step_"))
+        remaining = []
+        for number, rows in enumerate(groups):
+            missing = []
+            for index in rows:
+                report = output / f"group_{number}" / f"row_{index}.json"
+                if _read_scored_row(report, index, step) is None:
+                    # Retire a stale score before a worker rewrites its missing video.
+                    if report.is_file():
+                        report.replace(report.with_suffix(".json.incomplete"))
+                    missing.append(index)
+            remaining.append(missing)
+    else:
+        if resume and next(output.glob("group_*/row_*.json"), None) is not None:
+            raise ValueError(f"Cannot resume existing validation rows in {output} without {config_path.name}.")
+        pending = config_path.with_suffix(".json.tmp")
+        pending.write_text(json.dumps(config, indent=2) + "\n")
+        pending.replace(config_path)
+    if any(remaining):
+        with tempfile.TemporaryDirectory(prefix="weights_", dir=output) as work:
+            adapter = args.template
+            if not sft:
+                adapter = Path(work) / "adapter"
+                export_env = _worker_env("")
+                export_env.setdefault("OMP_NUM_THREADS", "4")
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        f"{PACKAGE}.export_video_edit_rl_adapter",
+                        "--actor-dir",
+                        str(checkpoint / "actor"),
+                        "--adapter",
+                        args.adapter,
+                        "--template",
+                        str(args.template),
+                        "--output-dir",
+                        str(adapter),
+                    ],
+                    env=export_env,
+                    check=True,
+                )
+            _generate_and_score(
+                args, output, adapter, remaining, source_dir, sft=sft, output_short_edge=args.output_short_edge,
+                on_progress=on_progress, resume=resume,
             )
-        _generate_and_score(
-            args, output, adapter, groups, source_dir, sft=sft, output_short_edge=args.output_short_edge,
-            on_progress=on_progress,
-        )
     summary = {**config, **_aggregate(output, indices, groups)}
     pending = output / "summary.json.tmp"
     pending.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
@@ -295,11 +333,107 @@ def _completed_checkpoints(directory: Path, steps: list[int] | None) -> list[Pat
     return [completed[step] for step in sorted(completed if steps is None else set(steps))]
 
 
+def _compare_with_sft(
+    args: argparse.Namespace,
+    run_dir: Path,
+    checkpoints: list[Path],
+    output: Path,
+    indices: list[int],
+    groups: list[list[int]],
+) -> None:
+    from .summarize_offline_validation import summarize_offline_validation
+
+    health = _reward_health(args.reward_url)
+    baseline_dir = output / "v6_sft"
+    if args.reuse_sft:
+        baseline = args.reuse_sft.resolve()
+        summary = json.loads((baseline / "summary.json").read_text())
+        expected = _validation_config(args, args.template.resolve(), indices, groups, health, sft=True)
+        _check_resume_config(summary, expected, baseline, partial=False)
+        if sorted(sample["row_index"] for sample in summary["samples"]) != sorted(indices):
+            raise ValueError(f"Incomplete SFT baseline in {baseline}")
+        for sample in summary["samples"]:
+            report = baseline / sample["report"]
+            record = json.loads(report.read_text())
+            for field in ("generated_video", "source_preview"):
+                media = report.parent / record[field]
+                if not media.is_file():
+                    raise FileNotFoundError(media)
+        if args.resume_sweep:
+            if baseline_dir.resolve(strict=True) != baseline:
+                raise ValueError(f"The SFT baseline in {output} differs from {baseline}")
+        else:
+            baseline_dir.symlink_to(os.path.relpath(baseline, output), target_is_directory=True)
+        print(f"Reusing {len(indices)} SFT scores and videos from {baseline}", flush=True)
+    else:
+        baseline_dir.mkdir()
+        _evaluate_checkpoint(
+            args, args.template.resolve(), baseline_dir, indices, groups, health, output / "sources", sft=True
+        )
+
+    completed = [baseline_dir]
+    pending = []
+    for checkpoint in checkpoints:
+        step_dir = output / checkpoint.name
+        summary_path = step_dir / "summary.json"
+        if args.resume_sweep and summary_path.is_file():
+            summary = json.loads(summary_path.read_text())
+            expected = _validation_config(args, checkpoint, indices, groups, health, sft=False)
+            _check_resume_config(summary, expected, step_dir, partial=False)
+            step = int(checkpoint.name.removeprefix("global_step_"))
+            samples = summary["samples"]
+            if sorted(s["row_index"] for s in samples) == sorted(indices) and all(
+                _read_scored_row(step_dir / s["report"], s["row_index"], step) is not None for s in samples
+            ):
+                completed.append(step_dir)
+                continue
+        pending.append(checkpoint)
+    summarize_offline_validation(output, completed)
+
+    page = None
+    if args.live_html:
+        from .live_validation_page import LiveValidationPage
+
+        page = LiveValidationPage(run_dir, output, checkpoints, baseline_dir.resolve())
+        print(f"Live validation page: {run_dir / 'validation.html'}", flush=True)
+    for checkpoint in pending:
+        step_dir = output / checkpoint.name
+        resume = bool(args.resume_sweep and step_dir.is_dir())
+        step_dir.mkdir(exist_ok=resume)
+        step = int(checkpoint.name.removeprefix("global_step_"))
+        progress = None
+        if page is not None:
+            progress = partial(page.refresh, step, f"正在评测第 {step} 步。")
+            progress(force=True)
+        try:
+            _evaluate_checkpoint(
+                args, checkpoint, step_dir, indices, groups, health, output / "sources", on_progress=progress,
+                resume=resume,
+            )
+        except BaseException:
+            if page is not None:
+                page.refresh(step, f"第 {step} 步评测中断，请查看该步的 group 日志。", force=True, finished=True)
+            raise
+        if progress is not None:
+            progress(force=True)
+        completed.append(step_dir)
+        summarize_offline_validation(output, completed)
+
+    if page is not None:
+        last_step = int(checkpoints[-1].name.removeprefix("global_step_"))
+        page.refresh(last_step, "全部 checkpoint 已完成。", force=True, finished=True)
+    pointer = output / ".latest_complete.json.tmp"
+    pointer.write_text(json.dumps({"run": output.name}) + "\n")
+    pointer.replace(output.parent / "latest_complete.json")
+    print(f"Validation means and paired scores: {output / 'reward_trend.csv'}, {output / 'paired_samples.csv'}")
+
+
 def main() -> None:
     """Evaluate a saved policy or a snapshot of the completed checkpoints in a run."""
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("checkpoint", type=Path, help="Training run directory, global_step_N directory, or its actor.")
     parser.add_argument("--steps", type=int, nargs="+", help="Evaluate these saved steps when given a training run.")
+    parser.add_argument("--resume-sweep", type=Path, help="Continue an existing SFT comparison with all saved steps.")
     parser.add_argument("--gpus", type=_gpu_pairs, default="1,2,3,4,5,6", help="Four or six local GPUs in TP pairs.")
     parser.add_argument("--compare-sft", action="store_true", help="Also score the warm-start SFT on the same rows.")
     parser.add_argument("--reuse-sft", type=Path, help="Use a completed v6_sft directory for --compare-sft.")
@@ -327,6 +461,8 @@ def main() -> None:
     if path.name == "actor":
         path = path.parent
     sweep = (path / "checkpoints").is_dir()
+    if args.resume_sweep and (not sweep or args.steps or not args.reuse_sft):
+        parser.error("--resume-sweep requires a training run and --reuse-sft, with all saved steps selected")
     if sweep:
         run_dir = path
         checkpoints = _completed_checkpoints(run_dir / "checkpoints", args.steps)
@@ -351,66 +487,27 @@ def main() -> None:
     indices, groups = _validation_groups(args.data_file, args.num_samples, len(args.gpus))
     root.mkdir(parents=True, exist_ok=True)
     prefix = f"{'sweep' if sweep else path.name}_{args.adapter}_{datetime.now():%Y%m%d_%H%M%S}_"
-    output = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
     if args.compare_sft:
-        from .summarize_offline_validation import summarize_offline_validation
-
-        health = _reward_health(args.reward_url)
-        completed = []
-        page = None
-        policies = [("v6_sft", args.template.resolve()), *((ckpt.name, ckpt) for ckpt in checkpoints)]
-        for policy, weights in policies:
-            policy_dir = output / policy
-            if policy == "v6_sft" and args.reuse_sft:
-                baseline = args.reuse_sft.resolve()
-                summary = json.loads((baseline / "summary.json").read_text())
-                expected = _validation_config(args, weights, indices, groups, health, sft=True)
-                for field, value in expected.items():
-                    if field not in ("gpu_pairs", "rows_by_group", "reward_url") and summary.get(field) != value:
-                        raise ValueError(f"Cannot reuse {baseline}: {field} differs.")
-                if sorted(sample["row_index"] for sample in summary["samples"]) != sorted(indices):
-                    raise ValueError(f"Incomplete SFT baseline in {baseline}")
-                for sample in summary["samples"]:
-                    report = baseline / sample["report"]
-                    record = json.loads(report.read_text())
-                    for field in ("generated_video", "source_preview"):
-                        media = report.parent / record[field]
-                        if not media.is_file():
-                            raise FileNotFoundError(media)
-                policy_dir.symlink_to(os.path.relpath(baseline, output), target_is_directory=True)
-                print(f"Reusing {len(indices)} SFT scores and videos from {baseline}", flush=True)
-                if args.live_html:
-                    from .live_validation_page import LiveValidationPage
-
-                    page = LiveValidationPage(run_dir, output, checkpoints, baseline)
-                    print(f"Live validation page: {run_dir / 'validation.html'}", flush=True)
-            else:
-                policy_dir.mkdir()
-                progress = None
-                if page is not None:
-                    step = int(weights.name.removeprefix("global_step_"))
-                    progress = partial(page.refresh, step, f"正在评测第 {step} 步。")
-                    progress(force=True)
+        lock_path = run_dir / ".validation_html.lock"
+        with (lock_path.open("a") if args.live_html or args.resume_sweep else nullcontext()) as lock:
+            if lock is not None:
                 try:
-                    _evaluate_checkpoint(
-                        args, weights, policy_dir, indices, groups, health, output / "sources",
-                        sft=policy == "v6_sft", on_progress=progress,
-                    )
-                except BaseException:
-                    if page is not None:
-                        page.refresh(step, f"第 {step} 步评测中断，请查看该步的 group 日志。", force=True, finished=True)
-                    raise
-                if progress is not None:
-                    progress(force=True)
-            completed.append(policy_dir)
-            summarize_offline_validation(output, completed)
-        pointer = output / ".latest_complete.json.tmp"
-        pointer.write_text(json.dumps({"run": output.name}) + "\n")
-        pointer.replace(root / "latest_complete.json")
-        if page is not None:
-            page.refresh(step, "全部 checkpoint 已完成。", force=True, finished=True)
-        print(f"Validation means and paired scores: {output / 'reward_trend.csv'}, {output / 'paired_samples.csv'}")
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    parser.exit(1, f"A live validation sweep is already running in {run_dir}.\n")
+            if args.resume_sweep:
+                output = args.resume_sweep.resolve()
+                if output.parent != root or not output.is_dir():
+                    parser.error(f"--resume-sweep must be an existing sweep directory under {root}")
+                saved_steps = {p.name for p in output.glob("global_step_*") if p.is_dir()}
+                missing = saved_steps.difference(checkpoint.name for checkpoint in checkpoints)
+                if missing:
+                    parser.error(f"Training checkpoints for existing validation results are missing: {sorted(missing)}")
+            else:
+                output = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+            _compare_with_sft(args, run_dir, checkpoints, output, indices, groups)
         return
+    output = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
     if not sweep:
         _evaluate_checkpoint(args, path, output, indices, groups, _reward_health(args.reward_url))
         return

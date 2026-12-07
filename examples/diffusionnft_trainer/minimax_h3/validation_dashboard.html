@@ -225,10 +225,15 @@ window.receiveValidation=function(snapshot){
   if(data && snapshot.version===data.version)return;
   const previous=data, previousStep=step;
   data=snapshot;
-  if(!previous){
+  if(!previous || previous.steps.join(',')!==data.steps.join(',')){
+    $('step').replaceChildren();
     for(const n of data.steps)$('step').add(new Option('SFT / RL 第 '+n+' 步',n));
   }
-  if(followLatest)step=data.current || data.steps[0];
+  if(!data.steps.includes(step))followLatest=true;
+  if(followLatest){
+    const latest=data.steps.filter(n=>data.results[n].length).pop();
+    step=data.current ?? latest ?? data.steps[0];
+  }
   $('step').value=String(step);
   if(step!==previousStep)page=0;
   $('run-status').textContent=data.status;
@@ -241,7 +246,7 @@ window.receiveValidation=function(snapshot){
     for(const value of [n,count+' / '+data.total,count?scoreFmt(sft):'—',count?scoreFmt(rl):'—',count?difference(rl-sft):'—'])tr.append(node('td',value));
     $('overview').append(tr);
   }
-  if(!previous || previousStep!==step || previous.results[step].length!==data.results[step].length)showRows();
+  if(!previous || previousStep!==step || JSON.stringify(previous.results[step])!==JSON.stringify(data.results[step]))showRows();
   const points=data.history;
   if(!previous || previous.history.length!==points.length){
     $('train-reward-charts').replaceWith(chartTemplate.cloneNode(true));
@@ -252,7 +257,7 @@ window.receiveValidation=function(snapshot){
 function refresh(){
   const script=document.createElement('script');
   script.src=snapshotPath+'?t='+Date.now();
-  script.onload=()=>{script.remove();if(!data || !data.finished)setTimeout(refresh,10000)};
+  script.onload=()=>{script.remove();setTimeout(refresh,data && data.finished?60000:10000)};
   script.onerror=()=>{script.remove();$('run-status').textContent='暂时无法读取最新评分，10 秒后重试。';setTimeout(refresh,10000)};
   document.head.append(script);
 }

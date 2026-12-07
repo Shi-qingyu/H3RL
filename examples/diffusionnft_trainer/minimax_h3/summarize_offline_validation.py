@@ -15,10 +15,28 @@
 
 import csv
 import json
+import math
 import os
 import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+
+METRICS = ("score", "instruction_following", "source_fidelity", "visual_quality")
+
+
+def _read_scored_row(path: Path, index: int, step: int) -> dict | None:
+    if not path.is_file():
+        return None
+    record = json.loads(path.read_text())
+    if record.get("row_index") != index or record.get("step") != step:
+        raise ValueError(f"Validation row or checkpoint differs in {path}")
+    if not all(type(record.get(key)) in (int, float) and math.isfinite(record[key]) for key in METRICS):
+        raise ValueError(f"Invalid reward in {path}")
+    for key in ("generated_video", "source_preview"):
+        if not (path.parent / record[key]).is_file():
+            return None
+    return record
 
 
 def _write_csv(path: Path, rows: list[dict]) -> None:
