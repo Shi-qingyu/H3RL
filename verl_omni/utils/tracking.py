@@ -160,37 +160,72 @@ def export_source_video_preview(
 
 
 def export_rollout_comparison(
-    source_path: str, edited_path: str, output_path: Path, *, width: int, score: float
+    source_path: str,
+    edited_path: str,
+    output_path: Path,
+    *,
+    width: int,
+    score: float,
+    preference_weights: Sequence[float] | None = None,
 ) -> None:
-    """Join aligned source and edited clips with a reward caption and the edited audio track."""
+    """Join aligned clips under a reward and optional preference header, keeping the edited audio."""
     from imageio_ffmpeg import get_ffmpeg_exe
     from PIL import Image, ImageDraw, ImageFont
 
-    # Draw the footer once. Some imageio-ffmpeg builds omit the drawtext filter.
+    # Draw the header once. Some imageio-ffmpeg builds omit the drawtext filter.
     layout_width = max(width, 256)
     font_size = min(28, layout_width // 16)
-    footer_height = 2 * ((font_size + 17) // 2)
     font = ImageFont.load_default(size=font_size)
-    footer = Image.new("RGB", (2 * layout_width, footer_height), "#182022")
-    draw = ImageDraw.Draw(footer)
-    for center, label in ((layout_width // 2, "Source"), (3 * layout_width // 2, f"Edited  |  Reward {score:.4f}")):
-        draw.text((center, footer_height // 2), label, fill="white", font=font, anchor="mm")
+    edited_labels = [f"Edited  |  Reward {score:.4f}"]
+    if preference_weights is not None:
+        weights = ", ".join(f"{weight:.3f}" for weight in preference_weights)
+        edited_labels.append(f"Omega = [{weights}]")
+    line_height = 2 * ((font_size + 17) // 2)
+    header_height = line_height * len(edited_labels)
+    header = Image.new("RGB", (2 * layout_width, header_height), "#182022")
+    draw = ImageDraw.Draw(header)
+    draw.text((layout_width // 2, header_height // 2), "Source", fill="white", font=font, anchor="mm")
+    for line, label in enumerate(edited_labels):
+        center = (3 * layout_width // 2, line * line_height + line_height // 2)
+        draw.text(center, label, fill="white", font=font, anchor="mm")
 
     with tempfile.TemporaryDirectory(dir=output_path.parent) as work:
-        caption = Path(work) / "footer.png"
+        caption = Path(work) / "header.png"
         result = Path(work) / "comparison.mp4"
-        footer.resize((2 * width, footer_height)).save(caption)
+        header.resize((2 * width, header_height)).save(caption)
         filters = (
-            f"[0:v:0][1:v:0]hstack=shortest=1,pad=iw:ih+{footer_height}[pair];"
-            "[pair][2:v:0]overlay=x=0:y=main_h-overlay_h[video]"
+            f"[0:v:0][1:v:0]hstack=shortest=1,pad=iw:ih+{header_height}:0:{header_height}[pair];"
+            "[pair][2:v:0]overlay=x=0:y=0[video]"
         )
         subprocess.run(
             [
-                get_ffmpeg_exe(), "-nostdin", "-loglevel", "error",
-                "-i", source_path, "-i", edited_path, "-i", str(caption),
-                "-filter_complex", filters, "-map", "[video]", "-map", "1:a:0?",
-                "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "copy",
-                "-movflags", "+faststart", str(result),
+                get_ffmpeg_exe(),
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-i",
+                source_path,
+                "-i",
+                edited_path,
+                "-i",
+                str(caption),
+                "-filter_complex",
+                filters,
+                "-map",
+                "[video]",
+                "-map",
+                "1:a:0?",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(result),
             ],
             check=True,
             timeout=_FFMPEG_TIMEOUT_S,

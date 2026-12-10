@@ -86,6 +86,7 @@ from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     BaseRayDiffusionTrainer,
     _resolve_rollout_media_field,
+    _rollout_data_extra_fields,
     _to_diffusion_worker_tensordict,
     _validate_generation_outputs,
     compute_advantage,
@@ -1764,10 +1765,12 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         TransferQueue instead of crossing the wire a second time.
         """
         with marked_timer("dump_rollout_generations", timing_raw, color="green"):
+            extra_fields = self.config.trainer.get("rollout_data_extra_fields", [])
+            select_fields = list(dict.fromkeys([*diffusion_dump_tq_fields(batch_meta), *extra_fields]))
             data = diffusion_tq_batch_to_dataproto(
                 batch_meta,
                 pad_token_id=self.tokenizer.pad_token_id or 0,
-                select_fields=diffusion_dump_tq_fields(batch_meta),
+                select_fields=select_fields,
             )
             inputs = self.tokenizer.batch_decode(data.batch["prompts"], skip_special_tokens=True)
             outputs = data.batch["responses"]
@@ -1801,6 +1804,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             audio_sample_rates = [audio_sample_rates[i] for i in sort_idx]
             media_kinds = [media_kinds[i] for i in sort_idx]
             reward_extra_infos_dict = {"uid": [batch_meta.keys[i] for i in sort_idx]}
+            reward_extra_infos_dict.update(_rollout_data_extra_fields(data, extra_fields, sort_idx))
             self._dump_generations(
                 inputs=inputs,
                 outputs=outputs,

@@ -43,6 +43,8 @@ class DiffusionLossConfig(BaseConfig):
     mix_beta: float = 0.5
     ref_kl_coef: float = 0.0
     adaptive_weight_min: float = 1e-5
+    # Per-objective reward metadata keys in the same order as the preference vector.
+    pareto_reward_keys: list[str] = field(default_factory=list)
     # Magnitude of the normalized DiffusionART endpoint direction.
     art_guidance_gain: float = 1.0
     # Reference SDE noise level for the ART directional mask.
@@ -68,6 +70,7 @@ class DiffusionLossConfig(BaseConfig):
             "grpo_guard",
             "diffusion_art",
             "diffusion_nft",
+            "pareto_nft",
             "omni_nft",
             "dgpo",
             "awm",
@@ -79,6 +82,12 @@ class DiffusionLossConfig(BaseConfig):
         ]
         if self.loss_mode not in valid_modes:
             raise ValueError(f"Invalid diffusion loss_mode: {self.loss_mode}. Must be one of {valid_modes}")
+        if self.loss_mode == "pareto_nft" and (
+            len(self.pareto_reward_keys) < 2
+            or any(not isinstance(key, str) or not key.strip() for key in self.pareto_reward_keys)
+            or len(set(self.pareto_reward_keys)) != len(self.pareto_reward_keys)
+        ):
+            raise ValueError("ParetoNFT needs at least two distinct nonempty pareto_reward_keys in preference order.")
         if self.loss_mode == "diffusion_art" and not (
             0 < self.art_guidance_gain < float("inf") and 0 < self.art_reference_noise_level < float("inf")
         ):

@@ -16,6 +16,7 @@
 import json
 import logging
 from concurrent.futures import Future
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -210,6 +211,66 @@ def test_v0_rollout_dump_prefers_current_batch_audio_over_tool_envelope():
     assert captured["audio_sample_rates"] == [48_000, 48_000]
 
 
+def test_rollout_jsonl_keeps_selected_tensor_rows_with_their_rewards(tmp_path):
+    data = DataProto.from_dict(
+        tensors={
+            "prompts": torch.ones(2, 1, dtype=torch.long),
+            "responses": torch.zeros(2, 3, 8, 8, dtype=torch.uint8),
+            "sample_level_scores": torch.tensor([[4], [3]]),
+            "preference_weights": torch.tensor([[0.25, 0.5, 0.25], [1.0, 0.0, 0.0]]),
+        },
+        non_tensors={"reward_model": [{}, {}], "media_kind": ["image", "image"]},
+    )
+    trainer = SimpleNamespace(
+        config=OmegaConf.create({"trainer": {"rollout_data_extra_fields": ["preference_weights"]}}),
+        tokenizer=SimpleNamespace(batch_decode=lambda *args, **kwargs: ["first", "second"]),
+        _dump_generations=partial(ray_diffusion_trainer.dump_generations, global_steps=7),
+    )
+    ray_diffusion_trainer.BaseRayDiffusionTrainer._log_rollout_data(
+        trainer, data, {"reward/axis": [4, 3]}, {}, tmp_path
+    )
+
+    rows = [json.loads(line) for line in (tmp_path / "7.jsonl").read_text().splitlines()]
+    assert [(row["preference_weights"], row["reward/axis"]) for row in rows] == [
+        ([0.25, 0.5, 0.25], 4),
+        ([1.0, 0.0, 0.0], 3),
+    ]
+
+
+@pytest.mark.parametrize("preferences", [None, [[0.12345678, 0.87654322, 0.0], [0.0, 0.0, 1.0]]], ids=["nft", "pareto"])
+def test_rollout_comparisons_match_jsonl_scores_and_preferences(monkeypatch, tmp_path, preferences):
+    captions = {}
+
+    def capture_comparison(source_path, edited_path, output_path, *, width, score, preference_weights=None):
+        captions[str(output_path)] = (edited_path, score, preference_weights)
+
+    monkeypatch.setattr(ray_diffusion_trainer, "_export_video", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ray_diffusion_trainer, "export_source_video_preview", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ray_diffusion_trainer, "export_rollout_comparison", capture_comparison)
+    scores = [0.7654321, 0.3456789]
+    ray_diffusion_trainer.dump_generations(
+        global_steps=7,
+        inputs=["first", "second"],
+        outputs=torch.zeros(2, 3, 3, 8, 8, dtype=torch.uint8),
+        gts=[None, None],
+        scores=scores,
+        reward_extra_infos_dict={"preference_weights": preferences} if preferences is not None else {},
+        dump_path=str(tmp_path),
+        source_videos=[str(tmp_path / "source.mp4")] * 2,
+        media_kind="video",
+        save_comparison=True,
+    )
+
+    rows = [json.loads(line) for line in (tmp_path / "7.jsonl").read_text().splitlines()]
+    for i, (row, score) in enumerate(zip(rows, scores, strict=True)):
+        assert row["score"] == score
+        if preferences is not None:
+            assert row["preference_weights"] == preferences[i]
+        else:
+            assert "preference_weights" not in row
+        assert captions[row["comparison_video"]] == (row["output"], score, row.get("preference_weights"))
+
+
 @pytest.mark.parametrize(
     ("key", "tool_value"),
     [
@@ -353,7 +414,9 @@ def test_v1_invalid_dtype_fails_before_background_submission(tmp_path, outputs):
 @pytest.mark.parametrize("media_kinds", [["video", "video"], ["video", "image"], ["video", "depth"]])
 def test_v1_rollout_dump_sorts_and_forwards_media_metadata(monkeypatch, media_kinds):
     trainer = object.__new__(_ConcreteTrainer)
-    trainer.config = OmegaConf.create({"trainer": {"rollout_data_max_samples": 1, "video_fps": 12}})
+    trainer.config = OmegaConf.create(
+        {"trainer": {"rollout_data_max_samples": 1, "video_fps": 12, "rollout_data_extra_fields": ["weights"]}}
+    )
     trainer.tokenizer = SimpleNamespace(
         pad_token_id=0,
         batch_decode=lambda prompts, skip_special_tokens: ["second", "first"],
@@ -372,6 +435,7 @@ def test_v1_rollout_dump_sorts_and_forwards_media_metadata(monkeypatch, media_ki
                 )
             ),
             "sample_level_scores": torch.tensor([[2.0], [1.0]]),
+            "weights": torch.tensor([[1.0, 0.0], [0.5, 0.5]]),
             "audio": audio,
         },
         non_tensor_batch={
@@ -392,6 +456,7 @@ def test_v1_rollout_dump_sorts_and_forwards_media_metadata(monkeypatch, media_ki
 
     assert captured["inputs"] == ["first", "second"]
     assert captured["scores"] == [1.0, 2.0]
+    assert captured["reward_extra_infos_dict"]["weights"] == [[0.5, 0.5], [1.0, 0.0]]
     torch.testing.assert_close(captured["outputs"][0], data.batch["responses"][1])
     torch.testing.assert_close(captured["audios"][0], audio[1])
     assert captured["audio_sample_rates"] == [48_000, 48_000]

@@ -509,6 +509,76 @@ def test_prepare_diffusion_nft_actor_batch() -> None:
     assert ((result.batch["reward_prob"] >= 0) & (result.batch["reward_prob"] <= 1)).all()
 
 
+def test_pareto_nft_matches_weighted_objective_losses_and_gradients() -> None:
+    from types import SimpleNamespace
+
+    from verl import DataProto
+
+    keys = [
+        "reward/video_edit/instruction_following",
+        "reward/video_edit/source_fidelity",
+        "reward/video_edit/visual_quality",
+    ]
+    loss_config = DiffusionLossConfig(
+        loss_mode="pareto_nft", pareto_reward_keys=keys, adv_clip_max=0.8, ref_kl_coef=0.2
+    )
+    actor = DiffusionActorConfig(strategy="fsdp2", rollout_n=3, diffusion_loss=loss_config)
+    config = SimpleNamespace(
+        actor_rollout_ref=SimpleNamespace(actor=actor),
+        algorithm=SimpleNamespace(
+            global_std=False, norm_adv_by_std_in_grpo=True, adv_mode="continuous", timestep_fraction=0.5
+        ),
+    )
+    weights = torch.tensor([[0.2, 0.3, 0.5], [1.0, 0.0, 0.0]] * 3)
+    scores = torch.tensor([[1, 5, 3], [105, 3, 90], [7, 0, 3], [100, 9, 92], [2, 3, 3], [160, 6, 99]]).float()
+    batch = DataProto.from_dict(
+        tensors={
+            "preference_weights": weights,
+            "latents_clean": torch.zeros(6, 1),
+            "train_timesteps": torch.ones(6, 4),
+        },
+        non_tensors={"uid": ["prompt"] * 6, **{key: scores[:, i].tolist() for i, key in enumerate(keys)}},
+    )
+    loss_fn = diffusion_algos.get_diffusion_loss_fn("pareto_nft")
+    loss_fn.validate_trainer_config(config)
+    data = loss_fn.prepare_actor_batch(batch, torch.zeros(6), config)
+
+    probs = torch.empty_like(scores)
+    for indices in ([0, 2, 4], [1, 3, 5]):
+        group = scores[indices]
+        z = (group - group.mean(dim=0)) / (group.std(dim=0, correction=0) + 1e-4)
+        probs[indices] = 0.5 + 0.5 * (z / loss_config.adv_clip_max).clamp(-1, 1)
+    expected = (weights * probs).sum(dim=1)
+    torch.testing.assert_close(data.batch["reward_prob"], expected[:, None].expand(-1, 2))
+
+    pred = torch.linspace(-0.4, 0.2, 6)[:, None].requires_grad_()
+    inputs = dict(
+        forward_prediction=pred,
+        old_prediction=torch.zeros_like(pred),
+        ref_forward_prediction=torch.full_like(pred, 0.4),
+        x0=torch.ones_like(pred),
+        xt=torch.zeros_like(pred),
+        t_expanded=torch.full_like(pred, 0.5),
+    )
+    actual, _ = loss_fn.compute_loss(**inputs, reward_prob=data.batch["reward_prob"][:, 0], config=actor)
+    individual = []
+    for i, weight in enumerate(weights):
+        sample = {k: value[i : i + 1] for k, value in inputs.items()}
+        for m, w in enumerate(weight):
+            loss, _ = loss_fn.compute_loss(**sample, reward_prob=probs[i : i + 1, m], config=actor)
+            individual.append(w * loss)
+    reference = torch.stack(individual).sum() / len(weights)
+    torch.testing.assert_close(actual, reference)
+    torch.testing.assert_close(torch.autograd.grad(actual, pred)[0], torch.autograd.grad(reference, pred)[0])
+
+    del batch.non_tensor_batch[keys[-1]]
+    with pytest.raises(ValueError, match="missing.*visual_quality"):
+        loss_fn.prepare_actor_batch(batch, torch.zeros(6), config)
+    batch.batch["preference_weights"][0, 0] = -0.1
+    with pytest.raises(ValueError, match="sum to one"):
+        loss_fn.prepare_actor_batch(batch, torch.zeros(6), config)
+
+
 def test_prepare_omni_nft_actor_batch_restores_single_component_axis() -> None:
     from types import SimpleNamespace
 

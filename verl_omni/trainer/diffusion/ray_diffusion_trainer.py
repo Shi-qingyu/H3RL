@@ -247,6 +247,19 @@ def _resolve_rollout_media_field(batch: DataProto, tool_extra, key: str):
     return values
 
 
+def _rollout_data_extra_fields(batch, names, sort_idx=None):
+    """Serialize selected per-sample tensors in the same row order as the saved outputs."""
+    fields = {}
+    for name in names:
+        if name in {"input", "output", "gts", "score", "step", "uid"}:
+            raise ValueError(f"Reserved rollout JSONL field: {name!r}")
+        values = batch.batch[name]
+        if sort_idx is not None:
+            values = values[sort_idx]
+        fields[name] = values.detach().cpu().tolist()
+    return fields
+
+
 def dump_generations(
     global_steps,
     inputs,
@@ -379,6 +392,7 @@ def dump_generations(
         source_errors = []
         comparison_paths = [None] * n
         comparison_errors = [None] * n
+        preference_weights = base_data.get("preference_weights")
         for i, source in enumerate(source_videos[:n]):
             try:
                 if not isinstance(source, str) or not os.path.isabs(source):
@@ -404,7 +418,12 @@ def dump_generations(
                 path = Path(visual_folder) / f"{i}.comparison.mp4"
                 try:
                     export_rollout_comparison(
-                        saved_sources[key], output_paths[i], path, width=width, score=float(scores[i])
+                        saved_sources[key],
+                        output_paths[i],
+                        path,
+                        width=width,
+                        score=float(scores[i]),
+                        preference_weights=preference_weights[i] if preference_weights is not None else None,
                     )
                     comparison_paths[i] = str(path)
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -673,6 +692,9 @@ class BaseRayDiffusionTrainer(ABC):
             reward_extra_infos_to_dump = {
                 k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in reward_extra_infos_dict.items()
             }
+            reward_extra_infos_to_dump.update(
+                _rollout_data_extra_fields(batch, self.config.trainer.get("rollout_data_extra_fields", []))
+            )
             if "request_id" in batch.non_tensor_batch:
                 reward_extra_infos_to_dump.setdefault(
                     "request_id",

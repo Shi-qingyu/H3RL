@@ -44,6 +44,9 @@ diffusion_loss:
   # DiffusionNFT minimum adaptive denominator for x0 reconstruction losses
   adaptive_weight_min: 1e-5
 
+  # ParetoNFT per-objective reward metadata keys in preference-vector order
+  pareto_reward_keys: []
+
   # Magnitude of the normalized DiffusionART endpoint direction
   art_guidance_gain: 1.0
 

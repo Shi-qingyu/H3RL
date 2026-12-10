@@ -102,6 +102,7 @@ actor_rollout_ref:
       mix_beta: 0.5
       ref_kl_coef: 0.0
       adaptive_weight_min: 1.0e-05
+      pareto_reward_keys: []
       art_guidance_gain: 1.0
       art_reference_noise_level: 0.8
       dpo_beta: 2000.0
@@ -698,6 +699,7 @@ trainer:
   video_fps: 24
   rollout_data_save_freq: 1
   rollout_data_max_samples: null
+  rollout_data_extra_fields: []
   validation_data_max_samples: null
   nnodes: 1
   n_gpus_per_node: 8

@@ -20,8 +20,12 @@ from verl.utils.tokenizer import normalize_token_ids
 
 from verl_omni.agent_loop.single_turn_agent_loop import DiffusionSingleTurnAgentLoop
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import MINIMAX_H3_TOKEN_ID_NATIVE_KEY, messages_to_text
+from verl_omni.pipelines.minimax_h3_diffusion_nft.preference import (
+    sample_preference_weights,
+    validate_preference_weights,
+)
 
-__all__ = ["MiniMaxH3DiffusionSingleTurnAgentLoop"]
+__all__ = ["MiniMaxH3DiffusionSingleTurnAgentLoop", "MiniMaxH3ParetoNFTAgentLoop"]
 
 
 @register("minimax_h3_diffusion_single_turn_agent")
@@ -108,3 +112,28 @@ class MiniMaxH3DiffusionSingleTurnAgentLoop(DiffusionSingleTurnAgentLoop):
         """Keep the legacy entry point aligned with Continuous Token behavior."""
         del tools, images, videos, audios, mm_processor_kwargs, remove_system_prompt
         return await self._tokenize_raw_text(messages)
+
+
+@register("minimax_h3_pareto_nft_agent")
+class MiniMaxH3ParetoNFTAgentLoop(MiniMaxH3DiffusionSingleTurnAgentLoop):
+    """Condition all rollouts for a source/instruction group on the same reward preference."""
+
+    async def run(self, sampling_params: dict[str, Any], **kwargs):
+        """Use fixed per-row or request weights when supplied, otherwise sample them for this group."""
+        sampling_params = dict(sampling_params)
+        extra_args = dict(sampling_params.get("extra_args") or {})
+        info = kwargs.get("extra_info") or {}
+        request_weights = sampling_params.pop("preference_weights", None)
+        weights = info.get("preference_weights")
+        if weights is None:
+            weights = request_weights if request_weights is not None else extra_args.get("preference_weights")
+        if weights is None:
+            # The trainer's uid is shared by repeats. V6's sample_id also stays stable across restarts.
+            group = info.get("sample_id") or kwargs.get("uid")
+            if group is None:
+                raise ValueError("Sampling H3 preference_weights requires extra_info.sample_id or a rollout group uid.")
+            step = sampling_params.get("global_steps") or 0
+            weights = sample_preference_weights(str(group), int(step), int(self.rollout_config.seed or 0))
+        extra_args["preference_weights"] = validate_preference_weights(weights)
+        sampling_params["extra_args"] = extra_args
+        return await super().run(sampling_params, **kwargs)

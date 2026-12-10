@@ -142,7 +142,6 @@ class MiniMaxH3DiffusionNFT(DiffusionModelBase):
         encoder_mask = model_inputs["encoder_mask"]
         timestep = model_inputs["timestep"]
         meta = model_inputs["latent_meta"]
-        sp_size = model_inputs.get("_h3_sp_size", 1)
         device = video_rows.device
         raw_patch = getattr(getattr(module, "config", None), "patch_size", (1, 2, 2))
         patch_size = (int(raw_patch[0]), int(raw_patch[1]), int(raw_patch[2]))
@@ -208,7 +207,7 @@ class MiniMaxH3DiffusionNFT(DiffusionModelBase):
                 condition_video_timestep=max(video_t, 0.999),
                 condition_audio_timestep=1.0 if ref_block_meta is not None else video_t,
             )
-            result = h3_ulysses_forward(
+            result = cls._forward_sample(
                 module,
                 {
                     "hidden_states": full_video_rows,
@@ -223,7 +222,8 @@ class MiniMaxH3DiffusionNFT(DiffusionModelBase):
                     "text_indices": text_indices.to(device),
                     "return_dict": False,
                 },
-                sp_size,
+                model_inputs,
+                index,
             )
             v_video, v_audio = split_dual_velocity(result)
             v_video = v_video[:, num_cond_video:]
@@ -232,6 +232,10 @@ class MiniMaxH3DiffusionNFT(DiffusionModelBase):
                 pack_video_audio_rows(h3_velocity_to_flow_match(v_video), h3_velocity_to_flow_match(v_audio))
             )
         return torch.cat(packed_velocities, dim=0)
+
+    @staticmethod
+    def _forward_sample(module, inputs, model_inputs, index):
+        return h3_ulysses_forward(module, inputs, model_inputs.get("_h3_sp_size", 1))
 
     @classmethod
     def forward_and_sample_previous_step(

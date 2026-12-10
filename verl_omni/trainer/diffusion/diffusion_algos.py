@@ -1164,40 +1164,74 @@ class DiffusionNFTLoss(DiffusionLossFn):
         return torch.stack(permuted, dim=0).long()
 
     @staticmethod
-    def prepare_actor_batch(
-        batch: DataProto,
-        reward_tensor: torch.Tensor,
-        config: Any,
-    ) -> DataProto:
+    def _compute_component_advantages(
+        scores: torch.Tensor,
+        uid: Sequence[Any],
+        *,
+        norm_by_std: bool,
+        global_std: bool,
+        epsilon: float = 1e-4,
+    ) -> torch.Tensor:
+        """Center each reward component by prompt group and optionally normalize it.
+
+        Use population standard deviation, either per group or across the full
+        batch. Each column represents one objective.
+        """
+        if scores.ndim != 2:
+            raise ValueError(f"NFT reward scores must have shape [B, K], got {tuple(scores.shape)}.")
+        if scores.shape[1] == 0:
+            raise ValueError("NFT reward scores must contain at least one component.")
+        if len(uid) != scores.shape[0]:
+            raise ValueError(f"NFT uid count {len(uid)} does not match reward batch size {scores.shape[0]}.")
+        if epsilon <= 0:
+            raise ValueError(f"NFT advantage epsilon must be positive, got {epsilon}.")
+
+        scores = scores.detach().float()
+        groups: dict[Any, list[int]] = defaultdict(list)
+        for index, group_id in enumerate(uid):
+            groups[group_id].append(index)
+
+        advantages = torch.empty_like(scores)
+        batch_std = scores.std(dim=0, correction=0) if global_std and norm_by_std else None
+        for indices in groups.values():
+            index_tensor = torch.tensor(indices, device=scores.device)
+            group_scores = scores.index_select(0, index_tensor)
+            centered = group_scores - group_scores.mean(dim=0, keepdim=True)
+            if norm_by_std:
+                std = batch_std if batch_std is not None else group_scores.std(dim=0, correction=0)
+                centered = centered / (std.unsqueeze(0) + epsilon)
+            advantages.index_copy_(0, index_tensor, centered)
+        return advantages
+
+    @classmethod
+    def _reward_statistics(
+        cls, batch: DataProto, reward_tensor: torch.Tensor, config: Any
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        advantages = cls._compute_group_advantages(
+            rewards=reward_tensor,
+            uid=batch.non_tensor_batch["uid"],
+            norm_by_std=config.algorithm.norm_adv_by_std_in_grpo,
+            global_std=config.algorithm.global_std,
+        )
+        probabilities = cls._advantage_to_reward_prob(
+            advantages, config.actor_rollout_ref.actor.diffusion_loss.adv_clip_max, config.algorithm.adv_mode
+        )
+        return advantages, probabilities
+
+    @classmethod
+    def prepare_actor_batch(cls, batch: DataProto, reward_tensor: torch.Tensor, config: Any) -> DataProto:
         """Prepare final-latent rollout data for DiffusionNFT actor updates."""
-
-        algorithm_cfg = config.algorithm
-        actor_cfg = config.actor_rollout_ref.actor
-        adv_clip_max = actor_cfg.diffusion_loss.adv_clip_max
-        timestep_shuffle_seed = actor_cfg.data_loader_seed
-
-        rollout_batch = {key: batch.batch[key] for key in batch.batch.keys()}
         if "uid" not in batch.non_tensor_batch:
             raise ValueError("DiffusionNFT actor batch requires `uid` in non_tensor_batch.")
-        rollout_batch["uid"] = batch.non_tensor_batch["uid"]
-
         for key in ("latents_clean", "train_timesteps"):
-            if key not in rollout_batch:
+            if key not in batch.batch:
                 raise ValueError(f"DiffusionNFT actor batch requires `{key}` from rollout.")
 
-        advantages = DiffusionNFTLoss._compute_group_advantages(
-            rewards=reward_tensor,
-            uid=rollout_batch["uid"],
-            norm_by_std=algorithm_cfg.norm_adv_by_std_in_grpo,
-            global_std=algorithm_cfg.global_std,
-        )
-        reward_prob = DiffusionNFTLoss._advantage_to_reward_prob(
-            advantages, adv_clip_max=adv_clip_max, adv_mode=algorithm_cfg.adv_mode
-        )
-        train_timesteps = DiffusionNFTLoss._select_train_timesteps(
-            rollout_batch["train_timesteps"],
-            timestep_fraction=algorithm_cfg.timestep_fraction,
-            seed=timestep_shuffle_seed,
+        advantages, reward_prob = cls._reward_statistics(batch, reward_tensor, config)
+        train_timesteps = cls._select_train_timesteps(
+            batch.batch["train_timesteps"],
+            timestep_fraction=config.algorithm.timestep_fraction,
+            seed=config.actor_rollout_ref.actor.data_loader_seed,
         )
         if reward_prob.ndim == 1 and train_timesteps.ndim == 2:
             reward_prob = reward_prob[:, None].expand(-1, train_timesteps.shape[1])
@@ -1208,6 +1242,52 @@ class DiffusionNFTLoss(DiffusionLossFn):
         batch.batch["returns"] = batch.batch["advantages"]
         batch.batch["sample_level_rewards"] = reward_tensor[:, None].expand(-1, train_timesteps.shape[1])
         return batch
+
+
+@register_diffusion_loss("pareto_nft")
+class ParetoNFTLoss(DiffusionNFTLoss):
+    """ParetoSlider late scalarization of per-objective DiffusionNFT losses."""
+
+    @classmethod
+    def validate_trainer_config(cls, config: Any) -> None:
+        super().validate_trainer_config(config)
+        if config.algorithm.global_std or not config.algorithm.norm_adv_by_std_in_grpo:
+            raise ValueError(
+                "ParetoNFT requires per-group normalization: set global_std=False and norm_adv_by_std_in_grpo=True."
+            )
+        if config.algorithm.adv_mode != "continuous":
+            raise ValueError("ParetoNFT requires algorithm.adv_mode=continuous.")
+
+    @classmethod
+    def _reward_statistics(
+        cls, batch: DataProto, reward_tensor: torch.Tensor, config: Any
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        loss_cfg = config.actor_rollout_ref.actor.diffusion_loss
+        keys = loss_cfg.pareto_reward_keys
+        weights = batch.batch.get("preference_weights")
+        if weights is None or weights.shape != (len(batch), len(keys)):
+            raise ValueError(f"ParetoNFT requires preference_weights of shape [{len(batch)}, {len(keys)}].")
+        weights = weights.detach().to(device=reward_tensor.device, dtype=torch.float32)
+        totals = weights.sum(dim=1)
+        if not weights.isfinite().all() or (weights < 0).any() or not torch.allclose(totals, torch.ones_like(totals)):
+            raise ValueError("ParetoNFT preference_weights must be finite, nonnegative and sum to one per sample.")
+
+        missing = [key for key in keys if key not in batch.non_tensor_batch]
+        if missing:
+            raise ValueError(f"ParetoNFT requires per-objective reward scores in non_tensor_batch: missing {missing}.")
+        scores = torch.as_tensor(
+            np.stack([batch.non_tensor_batch[key] for key in keys], axis=1).astype(np.float32),
+            device=weights.device,
+        )
+        if scores.shape != weights.shape or not scores.isfinite().all():
+            raise ValueError("ParetoNFT requires one finite scalar per sample for each reward objective.")
+
+        groups = [(uid, tuple(row)) for uid, row in zip(batch.non_tensor_batch["uid"], weights.tolist(), strict=True)]
+        advantages = cls._compute_component_advantages(scores, groups, norm_by_std=True, global_std=False)
+        probabilities = cls._advantage_to_reward_prob(advantages, loss_cfg.adv_clip_max, "continuous")
+        # The positive/negative prediction errors are shared across objectives. Mixing their
+        # coefficients after clipping gives the same gradient as weighting the individual NFT losses.
+        return (weights * advantages).sum(dim=1), (weights * probabilities).sum(dim=1)
 
 
 @register_diffusion_loss("omni_nft")
@@ -1384,46 +1464,6 @@ class OmniNFTLoss(DiffusionNFTLoss):
             config=config,
         )
         return DiffusionLossResult(loss=loss, metrics=metrics)
-
-    @staticmethod
-    def _compute_component_advantages(
-        scores: torch.Tensor,
-        uid: Sequence[Any],
-        *,
-        norm_by_std: bool,
-        global_std: bool,
-        epsilon: float = 1e-4,
-    ) -> torch.Tensor:
-        """Center each reward component by prompt group and optionally normalize it.
-
-        Use population standard deviation, either per group or across the full
-        batch. Normalize components before routing them to video/audio.
-        """
-        if scores.ndim != 2:
-            raise ValueError(f"OmniNFT reward scores must have shape [B, K], got {tuple(scores.shape)}.")
-        if scores.shape[1] == 0:
-            raise ValueError("OmniNFT reward scores must contain at least one component.")
-        if len(uid) != scores.shape[0]:
-            raise ValueError(f"OmniNFT uid count {len(uid)} does not match reward batch size {scores.shape[0]}.")
-        if epsilon <= 0:
-            raise ValueError(f"OmniNFT advantage epsilon must be positive, got {epsilon}.")
-
-        scores = scores.detach().float()
-        groups: dict[Any, list[int]] = defaultdict(list)
-        for index, group_id in enumerate(uid):
-            groups[group_id].append(index)
-
-        advantages = torch.empty_like(scores)
-        batch_std = scores.std(dim=0, correction=0) if global_std and norm_by_std else None
-        for indices in groups.values():
-            index_tensor = torch.tensor(indices, device=scores.device)
-            group_scores = scores.index_select(0, index_tensor)
-            centered = group_scores - group_scores.mean(dim=0, keepdim=True)
-            if norm_by_std:
-                std = batch_std if batch_std is not None else group_scores.std(dim=0, correction=0)
-                centered = centered / (std.unsqueeze(0) + epsilon)
-            advantages.index_copy_(0, index_tensor, centered)
-        return advantages
 
     @staticmethod
     def _build_reward_routing_matrix(

@@ -31,6 +31,8 @@ else:
 
 _WEIGHTS = "pytorch_lora_weights.safetensors"
 _FACTOR = re.compile(r"(.+\.lora_[AB])\.([^.]+)\.weight")
+_PROJECTOR_PREFIX = "transformer.time_embedder.preference_projector."
+_PROJECTOR_KEYS = (_PROJECTOR_PREFIX + "lora_A.weight", _PROJECTOR_PREFIX + "lora_B.weight")
 
 
 def _merge_factor(values: list[torch.Tensor], shape: tuple[int, ...]) -> torch.Tensor:
@@ -99,9 +101,12 @@ def _read_rank(path: Path, adapter: str, shapes: dict[str, tuple[int, ...]]) -> 
             if name in factors:
                 raise ValueError(f"Duplicate adapter factor {name} in {path}")
             factors[name] = value
-    if factors.keys() != shapes.keys():
-        missing = sorted(shapes.keys() - factors.keys())[:3]
-        extra = sorted(factors.keys() - shapes.keys())[:3]
+    expected = set(shapes)
+    if any(".preference_projector." in key for key in state):
+        expected.update(_PROJECTOR_KEYS)
+    if factors.keys() != expected:
+        missing = sorted(expected - factors.keys())[:3]
+        extra = sorted(factors.keys() - expected)[:3]
         raise ValueError(f"{path.name}: incomplete {adapter} adapter (missing={missing}, extra={extra})")
     return factors
 
@@ -149,6 +154,15 @@ def export_adapter(actor_dir: Path, adapter: str, template: Path, output_dir: Pa
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     with _MODEL_IO.publication_directory(output_dir, completion_marker="conversion_manifest.json") as stage:
         ranks = [_read_rank(path, adapter, shapes) for path in paths]
+        if any(rank.keys() != ranks[0].keys() for rank in ranks):
+            raise ValueError("Checkpoint ranks disagree on the presence of preference-projector weights")
+        pareto = _PROJECTOR_KEYS[0] in ranks[0]
+        if pareto:
+            model_config = _MODEL_IO.read_json(
+                saved_config if saved_config.is_file() else base_transformer / "config.json"
+            )
+            shapes[_PROJECTOR_KEYS[0]] = (config["r"], 6)
+            shapes[_PROJECTOR_KEYS[1]] = (model_config["time_embed_dim"], config["r"])
         tensors = {k: _merge_factor([rank.pop(k) for rank in ranks], shape) for k, shape in shapes.items()}
         metadata = {
             "format": "pt",
@@ -161,6 +175,7 @@ def export_adapter(actor_dir: Path, adapter: str, template: Path, output_dir: Pa
             {
                 "schema_version": 1,
                 "format": "minimax_h3_rl_lora",
+                **({"algorithm": "pareto_nft"} if pareto else {}),
                 "base_model": manifest["base_model"],
                 "base_weights_merged": False,
                 "checkpoint": str(actor_dir),

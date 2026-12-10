@@ -53,7 +53,8 @@ def test_hsdp_uses_mesh_coordinates_and_checks_replicas(corrupt):
         dist.destroy_process_group()
 
 
-def test_select_named_policy_and_require_all_files(tmp_path):
+@pytest.mark.parametrize("pareto", [False, True])
+def test_select_named_policy_and_require_all_files(tmp_path, pareto):
     template = tmp_path / "sft"
     template.mkdir()
     stem = "transformer_blocks.0.attn.to_q.lora_A"
@@ -76,6 +77,14 @@ def test_select_named_policy_and_require_all_files(tmp_path):
         f"{stem}.default.weight": torch.ones(2, 4),
         "attn.to_q.base_layer.weight": torch.zeros(4, 4),
     }
+    hf_dir = actor / "huggingface"
+    hf_dir.mkdir()
+    (hf_dir / "config.json").write_text('{"time_embed_dim":8}')
+    projector = "time_embedder.preference_projector"
+    if pareto:
+        for adapter, scalar in (("default", 1.0), ("old", 7.0)):
+            state[f"{projector}.lora_A.{adapter}.weight"] = torch.full((2, 6), scalar)
+            state[f"{projector}.lora_B.{adapter}.weight"] = torch.full((8, 2), -scalar)
     for rank in range(2):
         torch.save(state, actor / f"model_world_size_2_rank_{rank}.pt")
     for adapter in ("old", "default"):
@@ -84,11 +93,21 @@ def test_select_named_policy_and_require_all_files(tmp_path):
         metadata = json.loads((result / "conversion_manifest.json").read_text())
         assert (metadata["adapter"], metadata["step"], metadata["format"]) == (adapter, 5, "minimax_h3_rl_lora")
         published = load_file(result / "pytorch_lora_weights.safetensors")
-        assert set(published) == {name}
+        expected_names = {name}
+        if pareto:
+            assert metadata["algorithm"] == "pareto_nft"
+            for suffix in ("lora_A", "lora_B"):
+                key = f"transformer.{projector}.{suffix}.weight"
+                expected_names.add(key)
+                torch.testing.assert_close(published[key], state[f"{projector}.{suffix}.{adapter}.weight"])
+        assert set(published) == expected_names
         torch.testing.assert_close(published[name], state[f"{stem}.{adapter}.weight"])
 
-    hf_dir = actor / "huggingface"
-    hf_dir.mkdir()
+    if pareto:
+        del state[f"{projector}.lora_B.old.weight"]
+        torch.save(state, actor / "model_world_size_2_rank_1.pt")
+        with pytest.raises(ValueError, match="incomplete old adapter"):
+            export_adapter(actor, "old", template, tmp_path / "incomplete_projector")
     (hf_dir / "config.json").write_text('{"_name_or_path":"/another/transformer_ref"}')
     with pytest.raises(ValueError, match="Training base"):
         export_adapter(actor, "old", template, tmp_path / "wrong_base")

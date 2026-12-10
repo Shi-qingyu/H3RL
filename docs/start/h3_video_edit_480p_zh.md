@@ -1,6 +1,6 @@
 # MiniMax-H3 视频编辑 RL 训练（480p）
 
-Last updated: 12/07/2026
+Last updated: 12/10/2026
 
 当前训练用 DiffusionNFT 微调 MiniMax-H3 的 V6 SFT LoRA，任务是按指令移除视频中的人物。4 台训练机各提供 8 张 GPU，独立的奖励机提供 1 张 GPU。**沿用现有环境和数据时，直接从第 3 节开始。**
 
@@ -152,3 +152,62 @@ bash scripts/train/train_source_480p.sh trainer.total_training_steps=20 actor_ro
 | `trainer.save_freq` / `trainer.rollout_data_save_freq` | `10` / `10` | 每 10 步分别保存 checkpoint 和生成样例。 |
 
 同一份 480p 训练表也支持 DiffusionART，其启动命令、学习率和批量设置见 [H3 DiffusionART 配方](../../examples/diffusionart_trainer/minimax_h3/README.md)。
+
+## 6. 用 ParetoSlider 训练可控的编辑策略
+
+三维偏好 `[IF, SF, VQ]` 依次表示指令遵循、源视频保真度和视觉质量，三项非负且总和为 1。每轮为每条指令采样一组偏好，同组四个候选共享这组偏好。VideoReward 一次请求返回三项原始评分。每一项分别在候选组内标准化、裁剪，再映射到 DiffusionNFT 正分支的混合概率，最后按该组偏好加权合并三个概率。[ParetoSlider 论文 §4.1](https://arxiv.org/html/2604.20816v2#S4.SS1)
+
+H3 采用论文中的时间嵌入条件化思路。对每个偏好分量取 `sin(πω)` 和 `cos(πω)`，将 6 个值传给 `6 → 32 → 2688` 的 SiLU 投影器，再把输出加到每个扩散时间步的 `temb`。各模态的 block AdaLN 和输出层都读取这个嵌入。末层零初始化，因此第一次 rollout 保持所选初始策略的输出。当前策略和旧策略各自维护投影器，冻结参考策略使用原始时间嵌入。论文的 LTX-2 视频实验使用了视频 token 的 FFN 残差注入。[论文中的架构选择 §4.2](https://arxiv.org/html/2604.20816v2#S4.SS2)
+
+按第 3、4 节准备好集群和奖励服务后，在 head 提交。这个入口和 32 卡基线使用同一套 V6 SFT LoRA、`train_passerby_remove_480p_min22.parquet`、四条指令 × 四个候选以及 20 步采样。它会从 SFT 初始化，在 `pareto_nft_source_and_output_480p_32gpu_*` 下创建新的实验。历史运行 `rl_source_and_output_480p_32gpu_20261130_152134_GtT9z3` 从第 70 步恢复时切换到这张训练表。
+
+```bash
+bash scripts/train/train_pareto_480p.sh
+```
+
+每个候选的 `rollout_data/<step>/<i>.comparison.mp4` 左侧是源视频，右侧是编辑结果。右侧视频上方显示 Reward 和该候选生成时使用的 Omega（依次为 IF、SF、VQ，显示三位小数）。`rollout_data/<step>.jsonl` 的对应行保存完整精度的 `preference_weights` 和三项原始评分。默认配方的视频标题 Reward 对应三项评分的均值。
+
+先跑两个更新并验证保存路径时，可以使用以下覆盖参数。
+
+```bash
+bash scripts/train/train_pareto_480p.sh trainer.total_training_steps=2 trainer.save_freq=1
+```
+
+也可以用历史运行第 540 步的已训练策略初始化新实验。下面的命令从 32 份模型分片中导出 `default` LoRA，写到历史目录之外。在启动脚本末尾覆盖 actor 的加载路径，训练的 `default`、初始 rollout 策略 `old`、冻结的 KL 参考策略 `reference` 都从这份 LoRA 开始。偏好投影的初始输出为零，优化器、数据游标和训练步数从头开始。
+
+```bash
+source .venv/bin/activate
+source examples/diffusionnft_trainer/minimax_h3/video_edit_v6.env
+baseline="$V6_OUTPUT_DIR/rl_source_and_output_480p_32gpu_20261130_152134_GtT9z3"
+init_adapter="$V6_OUTPUT_DIR/pareto_init_GtT9z3_step_540"
+python -m examples.diffusionnft_trainer.minimax_h3.export_video_edit_rl_adapter \
+  --actor-dir "$baseline/checkpoints/global_step_540/actor" --adapter default \
+  --template "$V6_OUTPUT_DIR/sft_lora" --output-dir "$init_adapter"
+bash scripts/train/train_pareto_480p.sh "actor_rollout_ref.model.lora_adapter_path=$init_adapter"
+```
+
+从新实验选择一个 checkpoint，导出当前策略。下面的 `PARETO_RUN` 指启动时打印的目录，`STEP` 指该目录里已经保存的步数。
+
+```bash
+source .venv/bin/activate
+source examples/diffusionnft_trainer/minimax_h3/video_edit_v6.env
+python -m examples.diffusionnft_trainer.minimax_h3.export_video_edit_rl_adapter \
+  --actor-dir "$PARETO_RUN/checkpoints/global_step_$STEP/actor" --adapter default \
+  --template "$V6_OUTPUT_DIR/sft_lora" --output-dir "$PARETO_RUN/adapter_step_$STEP"
+```
+
+固定输入和 seed 扫描偏好时，在验证集上给每个偏好使用独立输出目录。这个例子读取第 0 行，沿用训练时的源视频短边 480 和 20 个去噪步，并保存三个原始分数供对照。将 `VIDEO_REWARD_URL` 设为第 3 节的评分地址。
+
+```bash
+for pref in '1 0 0' '0 1 0' '0 0 1' '0.333333 0.333333 0.333334'; do
+  read -r -a weights <<< "$pref"
+  H3_REFERENCE_VIDEO_SHORT_EDGE=480 python -m examples.diffusionnft_trainer.minimax_h3.infer_minimax_h3_video_edit \
+    --model-path "$MODEL_PATH" --data-file "$DATA_DIR/test.parquet" \
+    --lora-path "$PARETO_RUN/adapter_step_$STEP" \
+    --output-dir "$PARETO_RUN/validation_${STEP}_${pref// /_}" \
+    --validation-indices 0 --validation-output-short-edge 480 --reward-url "$VIDEO_REWARD_URL" \
+    --num-inference-steps 20 --seed 42 --preference-weights "${weights[@]}"
+done
+```
+
+`--preference-weights` 控制模型生成。`--score-weights` 只计算验证报告里的加权总分。比较控制效果时，按相同指令和 seed 配对，分别看 IF、SF 和 VQ 的变化。

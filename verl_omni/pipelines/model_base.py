@@ -193,6 +193,11 @@ class DiffusionModelBase(ABC):
         return
 
     @classmethod
+    def configure_policy_adapters(cls, module: torch.nn.Module, model_config: DiffusionModelConfig) -> None:
+        """Attach policy-specific modules after named adapters load and before FSDP wrapping."""
+        return
+
+    @classmethod
     def prepare_processor_files(cls, model_path: str) -> Optional[str]:
         """Prepare model-specific processor files before ``hf_processor()`` loads them.
 

@@ -170,6 +170,9 @@ trainer:
   # Cap on the number of samples dumped per train rollout step (null = all)
   rollout_data_max_samples: null
 
+  # Additional per-sample tensor fields to include in train rollout JSONL records
+  rollout_data_extra_fields: []
+
   # Cap on the number of samples dumped per validation run (null = all)
   validation_data_max_samples: null
 

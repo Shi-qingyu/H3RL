@@ -53,6 +53,7 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     ref2va_reference_image_short_edge,
     validate_ref2va_reference_image_short_edge,
 )
+from verl_omni.pipelines.minimax_h3_diffusion_nft.preference import validate_preference_weights
 from verl_omni.utils.tracking import _export_video
 
 
@@ -62,6 +63,8 @@ class H3SFTInferencePipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3Pipeline)
     def __init__(self, *, od_config, prefix: str = "") -> None:
         super().__init__(od_config=od_config, prefix=prefix)
         self._install_lora_layout()
+        self._preference_factors = None
+        self._preference_lora_id = None
 
     def _load_diffusion_lora_adapter(self, *, lora_request, lora_path, dtype):
         adapter_dir = Path(lora_path)
@@ -72,6 +75,11 @@ class H3SFTInferencePipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3Pipeline)
             raise ValueError("The LoRA must be separate from the official H3 base.")
         config = json.loads((adapter_dir / "adapter_config.json").read_text())
         tensors = load_file(str(adapter_dir / "pytorch_lora_weights.safetensors"), device="cpu")
+        factors = None
+        if manifest.get("algorithm") == "pareto_nft":
+            from verl_omni.pipelines.minimax_h3_pareto_nft.conditioning import split_preference_projector
+
+            tensors, factors = split_preference_projector(tensors)
         tensors, config = self.map_lora_update_to_engine(tensors, config)
         helper = PEFTHelper.from_dict(config)
         model = LoRAModel.from_lora_tensors(
@@ -82,6 +90,8 @@ class H3SFTInferencePipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3Pipeline)
             dtype=dtype,
             weights_mapper=None,
         )
+        self._preference_lora_id = lora_request.lora_int_id
+        self._preference_factors = factors
         return model, helper
 
     def _validate_diffusion_lora_binding(self, *, lora_model, bound_lora_names) -> None:
@@ -124,7 +134,15 @@ class H3SFTInferencePipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3Pipeline)
                 if extra.get(MINIMAX_H3_TOKEN_ID_NATIVE_KEY)
                 else nullcontext()
             )
-            with context:
+            preference_context = nullcontext()
+            adapter = request.sampling_params.lora_request
+            if adapter is not None and self._preference_lora_id == adapter.lora_int_id and self._preference_factors:
+                from verl_omni.pipelines.minimax_h3_pareto_nft.conditioning import native_preference_condition
+
+                preference_context = native_preference_condition(self, request, self._preference_factors)
+            elif "preference_weights" in extra:
+                raise ValueError("The active inference adapter does not contain ParetoNFT preference weights.")
+            with context, preference_context:
                 return super().forward(request)
         finally:
             self._h3_prompt_ids = None
@@ -193,6 +211,13 @@ def main() -> None:
     parser.add_argument("--validation-output-short-edge", type=int, help="Scale each validation canvas to this edge.")
     parser.add_argument("--reward-url", help="VideoReward /score endpoint for offline validation.")
     parser.add_argument("--score-weights", type=float, nargs=3, default=[1.0, 1.0, 1.0], metavar=("IF", "SF", "VQ"))
+    parser.add_argument(
+        "--preference-weights",
+        type=float,
+        nargs=3,
+        metavar=("IF", "SF", "VQ"),
+        help="Condition a ParetoNFT policy on instruction following, source fidelity and visual quality (sum = 1).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--num-inference-steps", type=int, default=40)
     parser.add_argument("--tensor-parallel-size", type=int, default=2)
@@ -218,6 +243,13 @@ def main() -> None:
         parser.error("Offline validation requires --lora-path pointing to the selected adapter.")
     if any(not math.isfinite(w) or w < 0 for w in args.score_weights) or not 0 < sum(args.score_weights) < math.inf:
         parser.error("--score-weights must be finite, nonnegative and have a positive finite sum.")
+    if args.preference_weights is not None:
+        if args.base_only or args.validation_sft or args.lora_path is None:
+            parser.error("--preference-weights requires an exported ParetoNFT RL adapter.")
+        try:
+            args.preference_weights = validate_preference_weights(args.preference_weights)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.attention_backend is None:
         args.attention_backend = "TORCH_SDPA" if rollout_geometry else "FLASH_ATTN_3_HUB"
     ffmpeg_exe = shutil.which(args.ffmpeg)
@@ -245,6 +277,8 @@ def main() -> None:
         adapter_manifest = json.loads((lora_path / "conversion_manifest.json").read_text())
         if Path(adapter_manifest["base_model"]).resolve() != model_path:
             raise ValueError("The adapter was prepared for a different H3 base.")
+        if (adapter_manifest.get("algorithm") == "pareto_nft") != (args.preference_weights is not None):
+            raise ValueError("Use --preference-weights with each exported ParetoNFT policy and only with that policy.")
         expected_format = "minimax_h3_sft_lora" if args.validation_sft else "minimax_h3_rl_lora"
         if validate and adapter_manifest.get("format") != expected_format:
             raise ValueError(f"Offline validation expected an adapter of format {expected_format}.")
@@ -304,7 +338,11 @@ def main() -> None:
         "selected_samples": count,
     }
     config_path = output_dir / "run_config.json"
-    if not (args.resume_validation and config_path.exists()):
+    if args.resume_validation and config_path.exists():
+        previous = json.loads(config_path.read_text())
+        if previous.get("preference_weights") != args.preference_weights:
+            raise ValueError("Existing validation results use different conditioning preference weights.")
+    else:
         config_path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
     policy_name = "h3-rl-v6" if validate and not args.validation_sft else "h3-sft-v6"
     lora_request = LoRARequest(policy_name, 1, str(lora_path)) if lora_path else None
@@ -419,6 +457,11 @@ def main() -> None:
                         "duration_seconds": requested_frames / fps,
                         "video_flow_shift": 12.0,
                         "reference_image_short_edge": args.reference_image_short_edge,
+                        **(
+                            {"preference_weights": args.preference_weights}
+                            if args.preference_weights is not None
+                            else {}
+                        ),
                         **({MINIMAX_H3_TOKEN_ID_NATIVE_KEY: True} if rollout_geometry else {}),
                     },
                 )
@@ -467,6 +510,8 @@ def main() -> None:
                     "output_shape": list(frames.shape),
                     "fps": fps,
                 }
+                if args.preference_weights is not None:
+                    record["preference_weights"] = args.preference_weights
                 if validate:
                     archived = _archive_validation_source(source, source_dir)
                     scores = asyncio.run(_score_validation(frames, info, fps, args.reward_url, args.score_weights))
